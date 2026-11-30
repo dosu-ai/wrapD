@@ -249,7 +249,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("active days", t["active_days"], 2)
 
     html = wrapped.render(
-        {**data, "name": "</script><b>"},
+        {**data, "name": "</script><!--<b>"},
         Path(__file__).parents[1] / "assets" / "template.html",
     )
     check("placeholders replaced", re.findall(r"__[A-Z_]+__", html), [])
@@ -262,8 +262,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check(
         "data script closes once",
         blob is not None and json.loads(blob.group(1))["name"],
-        "</script><b>",
+        "</script><!--<b>",
     )
+    check("data has no raw <", "<" in blob.group(1) if blob else None, False)
 
 
 # Sources and scope: a second Claude config dir, project filters, private mode, scan.
@@ -789,6 +790,47 @@ with tempfile.TemporaryDirectory() as tmp:
     # 2 real fixes; a silenced check, a skipped test and --no-verify went around
     check("share of checks fixed for real", q["hero"], "40%")
     check("the meter shows the headline", q["score"], 40)
+
+
+# A fix counts only when the same check comes back passing.
+def result(cid, failed=False, text=None):
+    content = text or ("Exit code 1" if failed else "ok")
+    return [
+        (
+            "user",
+            [{"type": "tool_result", "tool_use_id": cid, "content": content, "is_error": failed or bool(text)}],
+        )
+    ]
+
+
+def call(cid, name="Bash", **inp):
+    return [("assistant", [{"type": "tool_use", "id": cid, "name": name, "input": inp}])]
+
+
+broken = run("c1", "pytest", failed=True) + edit("src/login.py", "a", "b")
+for label, steps, clean in [
+    # the re-check and a read go out together, then the re-check fails
+    (
+        "a failing re-check isn't settled by a call made alongside it",
+        call("c2", command="pytest") + call("r1", "Read", file_path="/x") + result("c2", failed=True) + result("r1"),
+        0,
+    ),
+    (
+        "a passing re-check made alongside another call counts",
+        call("c2", command="pytest") + call("r1", "Read", file_path="/x") + result("c2") + result("r1"),
+        1,
+    ),
+    ("a different check passing doesn't prove the fix", run("c2", "ruff check ."), 0),
+    (
+        "a rejected re-check never ran",
+        call("c2", command="pytest") + result("c2", text="The user doesn't want to proceed with this tool use."),
+        0,
+    ),
+    ("a re-check with no result proves nothing", call("c2", command="pytest"), 0),
+]:
+    with tempfile.TemporaryDirectory() as tmp:
+        claude_session(Path(tmp), "r", [("user", "the login test is failing")] + broken + steps + [("user", "thanks")])
+        check(label, quick_factor(Path(tmp), Path(tmp) / "none")["fixes"]["clean"], clean)
 
 # No fixes seen (Cursor keeps no edits): what you asked for decides it.
 plain = [("user", f"add the export button to page {i}") for i in range(150)]

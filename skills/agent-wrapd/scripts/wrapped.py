@@ -163,6 +163,9 @@ REJECTED = re.compile(
 EXIT_FAIL = re.compile(
     r'exit_code\\*"\s*:\s*[1-9]|Process exited with code [1-9]|Exit code: [1-9]'
 )
+EXIT_OK = re.compile(
+    r'exit_code\\*"\s*:\s*0\b|Process exited with code 0\b|Exit code: 0\b'
+)
 CALL_ID = re.compile(r'"call_id":"([^"]+)"')
 TIMESTAMP = re.compile(r'"timestamp":"([^"]+)"')
 MIN_TOOL_CALLS = 50  # least reliable tool needs at least this many calls
@@ -352,7 +355,7 @@ def pick_books(tokens):
 def abbr(n: float) -> str:
     n = float(n)
     for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if abs(n) >= div:
+        if abs(n) >= div * 0.9995:  # 999,950 reads 1M, not 1000K
             v = n / div
             return (
                 f"{v:.0f}" if v >= 100 else f"{v:.1f}".rstrip("0").rstrip(".")
@@ -364,9 +367,34 @@ def parse_ts(value):
     if not value or not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone()
-    except ValueError:
+        value = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value).astimezone()
+    except (ValueError, OverflowError, OSError):
         return None
+
+
+def as_str(v):
+    return v if isinstance(v, str) else None
+
+
+def as_count(v) -> int:
+    """A token count from a log line: a sane whole number, else 0."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):  # None, "x", NaN, Infinity
+        return 0
+    return n if 0 < n < 10**13 else 0
+
+
+def log_lines(path):
+    """Lines of one log file. A directory, pipe, broken link or unreadable file gives none."""
+    try:
+        if not os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            yield from fh
+    except OSError:
+        return
 
 
 def tool_label(name: str) -> str:
@@ -381,6 +409,7 @@ _project_cache: dict[tuple, str] = {}
 
 
 def project_name(cwd, repo_url=None) -> str:
+    cwd, repo_url = as_str(cwd), as_str(repo_url)
     key = (cwd, repo_url)
     if key in _project_cache:
         return _project_cache[key]
@@ -428,13 +457,12 @@ def _project_name(cwd, repo_url):
 
 
 def first_cwd(path: Path):
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if '"cwd"' in line:
-                try:
-                    return json.loads(line).get("cwd")
-                except ValueError:
-                    continue
+    for line in log_lines(path):
+        if '"cwd"' in line:
+            try:
+                return json.loads(line).get("cwd")
+            except Exception:
+                continue
     return None
 
 
@@ -460,9 +488,14 @@ def human_text(text: str) -> str:
     s = text.lstrip()
     if s.startswith(INJECTED_PREFIXES):
         return ""
-    for _ in range(2):
-        s = TAG_BLOCK.sub("", s)
-    s = re.sub(r"\[Image[^\]]*\]", "", s)
+    closed = set(re.findall(r"</([a-zA-Z][\w:-]*)>", s))
+    if closed:  # "<module>", "<br>" and "List<String>" never close: nothing to strip
+        block = re.compile(
+            r"<(%s)\b[^>]*>.*?</\1>" % "|".join(map(re.escape, closed)), re.DOTALL
+        )
+        for _ in range(2):
+            s = block.sub("", s)
+    s = re.sub(r"\[Image[^\]\n]{0,80}\]", "", s)
     return s.strip()
 
 
@@ -503,6 +536,12 @@ def patch_stats(text: str):
         elif ln.startswith("-") and not ln.startswith("---"):
             minus.append(ln[1:])
     return len(plus), len(minus), files, ("\n".join(plus), "\n".join(minus))
+
+
+def check_kind(cmd: str):
+    """Which check a command runs, so a re-check is matched to the check that failed."""
+    m = CHECK_CMD.search(cmd)
+    return re.sub(r"\s+(run\s+)?", " ", m.group(0)).lower() if m else None
 
 
 def is_rage(text: str) -> bool:
@@ -554,6 +593,7 @@ class Session:
         "parent",
         "recheck",
         "red",
+        "red_kind",
         "rejects",
         "repo",
         "run_mark",
@@ -593,11 +633,13 @@ class Session:
         # A fix: a check fails, the agent edits, the check runs again.
         self.fixes = Counter()  # clean, tested, patched, bypass, dig
         self.red = False
+        self.red_kind = None  # which check failed, e.g. "pytest"
         self.fix_edits = 0
         self.fix_patch = self.fix_test = False
-        self.recheck = None  # (call id, bypassed) until we know it passed
+        self.recheck = None  # (call id, bypassed) until its result comes back
 
     def settle(self):
+        """The re-check came back passing: count the fix."""
         if not self.recheck:
             return
         patched = self.fix_patch or self.recheck[1]
@@ -605,7 +647,7 @@ class Session:
         if self.fix_test and not patched:
             self.fixes["tested"] += 1
         self.recheck = None
-        self.red, self.fix_edits = False, 0
+        self.red, self.red_kind, self.fix_edits = False, None, 0
         self.fix_patch = self.fix_test = False
 
     def end_run(self):
@@ -650,10 +692,12 @@ class Collector:
         self.tool_ids: dict[str, str] = {}
         self.tool_fail = Counter()
         self.check_calls: dict[str, Session] = {}
+        self.check_kind: dict[str, str] = {}
         self.first_seen: dict[str, datetime] = {}
         self.layers = Counter()
         self.check_runs = 0
         self.slots = defaultdict(set)  # ten-minute slot -> sessions active in it
+        self.skipped = 0  # log lines that did not look like the format
 
     def kept(self, cwd, repo=None):
         return self.keep is None or self.keep(project_name(cwd, repo))
@@ -682,7 +726,8 @@ class Collector:
             self.first_seen[agent] = ts
 
     def add_tokens(self, s: Session, ts, n, model):
-        if n <= 0:
+        n = as_count(n)
+        if not n:
             return
         proj = self.project(s)
         d = ts.date().isoformat()
@@ -693,12 +738,12 @@ class Collector:
         self.agent_tokens[s.agent] += n
         self.p_tokens[proj] += n
         self.p_days[proj].add(d)
-        if model and not model.startswith("<"):
+        if isinstance(model, str) and model and not model.startswith("<"):
             self.models[model] += n
             self.p_models[proj][model] += n
 
     def add_turn(self, s: Session, ts, text):
-        s.settle()
+        s.recheck = None  # no result came back for the re-check, so it proves nothing
         s.turns.append(text)
         s.end_run()
         s.run_mark, s.run_tools = s.active, 0
@@ -721,12 +766,21 @@ class Collector:
             if s.recheck and s.recheck[0] == call_id:
                 s.recheck = None  # still failing, so the same fix goes on
             s.red = True
+            s.red_kind = self.check_kind.get(call_id)
+
+    def check_passed(self, call_id):
+        s = self.check_calls.get(call_id)
+        if s and s.recheck and s.recheck[0] == call_id:
+            s.settle()
+
+    def check_rejected(self, call_id):
+        s = self.check_calls.get(call_id)
+        if s and s.recheck and s.recheck[0] == call_id:
+            s.recheck = None  # never ran, so the fix goes on
 
     def add_tool(
         self, s: Session, name, lines=(0, 0), files=(), cmd="", cid=None, code=("", "")
     ):
-        if s.recheck and s.recheck[0] != cid:
-            s.settle()  # no failure came back for the re-check
         label = tool_label(name)
         s.tools += 1
         s.run_tools += 1
@@ -746,9 +800,13 @@ class Collector:
         if shell and CHECK_CMD.search(cmd):
             s.checks += 1
             self.check_runs += 1
-            if cid:
-                self.check_calls[cid] = s
-                if s.red and s.fix_edits:
+            if RUNTIME_CMD.search(cmd):
+                self.layers["verification"] += 1
+            if cid and isinstance(cid, str):
+                kind = check_kind(cmd)
+                self.check_calls[cid], self.check_kind[cid] = s, kind
+                # only the check that failed can show the fix worked
+                if s.red and s.fix_edits and kind == s.red_kind:
                     s.recheck, bypass = (cid, bypass), False
         elif (shell and RUNTIME_CMD.search(cmd)) or RUNTIME_TOOL.search(name):
             s.checks += 1
@@ -776,14 +834,16 @@ class Collector:
 
     # ---- Claude Code ----
     def claude(self, root: Path):
-        if not root.is_dir():
+        if not os.path.isdir(root):
             return
         for proj_dir in sorted(root.iterdir()):
-            if not proj_dir.is_dir():
+            if not os.path.isdir(proj_dir):
                 continue
             for f in proj_dir.glob("*.jsonl"):
                 if self.keep is not None and not self.kept(first_cwd(f)):
                     continue
+                if "claude:" + f.stem in self.sessions:
+                    continue  # the same session in a copied or linked config dir
                 s = self.session("claude:" + f.stem, "Claude Code")
                 self._claude_file(f, s, sub=False)
                 for sf in (proj_dir / f.stem / "subagents").glob("*.jsonl"):
@@ -794,14 +854,16 @@ class Collector:
                     self._claude_file(sf, sub, sub=True)
 
     def _claude_file(self, path: Path, s: Session, sub: bool):
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+        for line in log_lines(path):
+            try:
                 if '"type":"assistant"' in line:
                     pass
                 elif '"type":"user"' in line:
                     if '"tool_result"' in line and "Request interrupted" not in line:
-                        if '"is_error":true' in line:
-                            self._claude_errors(line, s)
+                        if '"is_error":true' in line or (
+                            s.recheck and s.recheck[0] in line
+                        ):
+                            self._claude_results(line, s)
                         continue
                 elif '"custom-title"' in line[:80] or '"type":"summary"' in line[:80]:
                     pass
@@ -813,17 +875,17 @@ class Collector:
                     continue
                 t = d.get("type")
                 if t == "custom-title":
-                    s.title = d.get("customTitle") or s.title
+                    s.title = as_str(d.get("customTitle")) or s.title
                     continue
                 if t == "summary":
-                    s.title = s.title or d.get("summary")
+                    s.title = s.title or as_str(d.get("summary"))
                     continue
                 ts = parse_ts(d.get("timestamp"))
                 if not self.in_year(ts):
                     continue
                 if d.get("cwd") and not s.cwd:
                     s.cwd = d["cwd"]
-                if d.get("gitBranch") and d["gitBranch"] != "HEAD":
+                if as_str(d.get("gitBranch")) and d["gitBranch"] != "HEAD":
                     s.branch = d["gitBranch"]
                 if d.get("entrypoint") == "sdk-cli":
                     s.automated = True
@@ -837,7 +899,7 @@ class Collector:
                     if u and mid not in self.seen_msgs:
                         self.seen_msgs.add(mid)
                         n = sum(
-                            u.get(k) or 0
+                            as_count(u.get(k))
                             for k in (
                                 "input_tokens",
                                 "cache_creation_input_tokens",
@@ -874,8 +936,10 @@ class Collector:
                     text = human_text(raw)
                     if text:
                         self.add_turn(s, ts, text)
+            except Exception:
+                self.skipped += 1  # one odd line never costs the run
 
-    def _claude_errors(self, line, s):
+    def _claude_results(self, line, s):
         try:
             d = json.loads(line)
         except ValueError:
@@ -883,15 +947,16 @@ class Collector:
         if not self.in_year(parse_ts(d.get("timestamp"))):
             return
         for c in (d.get("message") or {}).get("content") or []:
-            if (
-                isinstance(c, dict)
-                and c.get("type") == "tool_result"
-                and c.get("is_error")
-            ):
-                if REJECTED.search(text_of(c.get("content"))):
-                    s.rejects += 1
-                else:
-                    self.tool_failed(c.get("tool_use_id"))
+            if not isinstance(c, dict) or c.get("type") != "tool_result":
+                continue
+            cid = c.get("tool_use_id")
+            if not c.get("is_error"):
+                self.check_passed(cid)
+            elif REJECTED.search(text_of(c.get("content"))):
+                s.rejects += 1
+                self.check_rejected(cid)
+            else:
+                self.tool_failed(cid)
 
     def _claude_tool(self, s, c):
         name = c.get("name") or "?"
@@ -924,15 +989,18 @@ class Collector:
         files = list((root / "sessions").rglob("*.jsonl")) + list(
             (root / "archived_sessions").glob("*.jsonl")
         )
+        seen = set()
         for f in sorted(files):
-            self._codex_file(f)
+            if f.name not in seen:  # a rollout both live and archived is read once
+                seen.add(f.name)
+                self._codex_file(f)
 
     def _codex_file(self, path: Path):
         s = None
         model = None
         prev_total = 0
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
+        for line in log_lines(path):
+            try:
                 head = line[:320]
                 if '"session_meta"' in head:
                     try:
@@ -943,7 +1011,7 @@ class Collector:
                     s.cwd = p.get("cwd") or s.cwd
                     git = p.get("git") or {}
                     s.repo = git.get("repository_url") or s.repo
-                    if git.get("branch"):
+                    if as_str(git.get("branch")):
                         s.branch = git["branch"]
                     if not self.kept(s.cwd, s.repo):
                         self.sessions.pop(s.sid, None)
@@ -971,10 +1039,12 @@ class Collector:
                     or '"custom_tool_call_output"' in head
                 ):
                     m = EXIT_FAIL.search(line)
-                    cid = CALL_ID.search(line) if m else None
-                    ts = TIMESTAMP.search(line) if cid else None
+                    cid = CALL_ID.search(line) if m or s.recheck else None
+                    ts = TIMESTAMP.search(line) if m and cid else None
                     if ts and self.in_year(parse_ts(ts.group(1))):
                         self.tool_failed(cid.group(1))
+                    elif cid and not m and EXIT_OK.search(line):
+                        self.check_passed(cid.group(1))
                     continue
                 if '"turn_context"' in head:
                     kind = "ctx"
@@ -999,12 +1069,14 @@ class Collector:
                 ts = parse_ts(d.get("timestamp"))
                 p = d.get("payload") or {}
                 if kind == "ctx":
-                    model = p.get("model") or model
+                    model = as_str(p.get("model")) or model
                     s.cwd = s.cwd or p.get("cwd")
                     continue
                 if kind == "tok":
                     tot = ((p.get("info") or {}).get("total_token_usage")) or {}
-                    total = tot.get("total_tokens") or 0
+                    total = as_count(tot.get("total_tokens"))
+                    if not total:
+                        continue  # an event with no totals; keep the baseline
                     delta = total - prev_total if total >= prev_total else total
                     prev_total = total
                     if self.in_year(ts) and delta > 0:
@@ -1059,17 +1131,22 @@ class Collector:
                     )
                     if text:
                         self.add_turn(s, ts, text)
+            except Exception:
+                self.skipped += 1  # one odd line never costs the run
 
     # ---- Cursor (turns only: no tokens or per-turn timestamps in its transcripts) ----
     def cursor(self, root: Path):
-        if not root.is_dir():
+        if not os.path.isdir(root):
             return
         for f in root.glob("*/agent-transcripts/**/*.jsonl"):
-            st = f.stat()
-            end = datetime.fromtimestamp(st.st_mtime).astimezone()
-            start = datetime.fromtimestamp(
-                getattr(st, "st_birthtime", st.st_mtime)
-            ).astimezone()
+            try:
+                st = f.stat()
+                end = datetime.fromtimestamp(st.st_mtime).astimezone()
+                start = datetime.fromtimestamp(
+                    getattr(st, "st_birthtime", st.st_mtime)
+                ).astimezone()
+            except (OSError, OverflowError, ValueError):
+                continue  # broken link, or a date the clock can't hold
             if not self.in_year(end):
                 continue
             cwd = resolve_dashed(f.parts[len(root.parts)])
@@ -1082,8 +1159,8 @@ class Collector:
             s.active = min((end - start).total_seconds(), 3600)
             self.mark_source("Cursor", start)
             self.day_sessions[end.date().isoformat()].add(s.sid)
-            with open(f, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
+            for line in log_lines(f):
+                try:
                     try:
                         d = json.loads(line)
                     except ValueError:
@@ -1103,11 +1180,13 @@ class Collector:
                                 self.add_tool(
                                     s, c.get("name") or "?", cmd=str(cmd or "")
                                 )
+                except Exception:
+                    self.skipped += 1  # one odd line never costs the run
 
     # ---- summary ----
     def build(self) -> dict:
         for s in self.sessions.values():
-            s.settle()
+            s.recheck = None
         subs = [s for s in self.sessions.values() if s.is_sub]
         children = Counter()
         for s in subs:
@@ -1583,7 +1662,7 @@ def profile(factors: list, recap: dict) -> dict:
     # dosu.dev/wrapd redraws the closing card (and its preview image) from these two params.
     slug = name.lower().replace(" ", "-")
     url = f"https://dosu.dev/wrapd?a={slug}&n=" + ".".join(
-        str(int(recap[k])) for k in CARD
+        str(min(int(recap[k]), 99_999_999)) for k in CARD
     )
     return {
         "name": name,
@@ -1600,10 +1679,13 @@ def discover_sources(home: Path = HOME) -> list:
     ~/.claude-<name>, $CLAUDE_CONFIG_DIR), plus Codex and Cursor."""
     claude_dirs = [
         home / ".claude",
-        *sorted(d for d in home.glob(".claude-*") if d.is_dir()),
+        *sorted(d for d in home.glob(".claude-*") if os.path.isdir(d)),
     ]
     if home == HOME and os.environ.get("CLAUDE_CONFIG_DIR"):
-        claude_dirs.append(Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser())
+        try:
+            claude_dirs.append(Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser())
+        except RuntimeError:  # "~nosuchuser/..."
+            pass
     codex = (
         Path(os.environ.get("CODEX_HOME") or home / ".codex")
         if home == HOME
@@ -1612,7 +1694,8 @@ def discover_sources(home: Path = HOME) -> list:
     found, ids = [], set()
 
     def add(kind, path, name):
-        if any(x["path"] == path for x in found):
+        real = os.path.realpath(path)  # ~/.claude reached twice through a link or ".."
+        if any(os.path.realpath(x["path"]) == real for x in found):
             return
         sid, n = name, 2
         while sid in ids:
@@ -1621,11 +1704,11 @@ def discover_sources(home: Path = HOME) -> list:
         found.append({"id": sid, "kind": kind, "path": path})
 
     for d in claude_dirs:
-        if (d / "projects").is_dir():
+        if os.path.isdir(d / "projects"):
             add("claude", d / "projects", d.name.lstrip(".") or "claude")
-    if (codex / "sessions").is_dir() or (codex / "archived_sessions").is_dir():
+    if os.path.isdir(codex / "sessions") or os.path.isdir(codex / "archived_sessions"):
         add("codex", codex, "codex")
-    if (home / ".cursor" / "projects").is_dir():
+    if os.path.isdir(home / ".cursor" / "projects"):
         add("cursor", home / ".cursor" / "projects", "cursor")
     return found
 
@@ -1640,7 +1723,10 @@ def collect_sources(sources, year, projects=None, exclude=None) -> dict:
         )
     c = Collector(year, keep)
     for src in sources:
-        getattr(c, src["kind"])(Path(src["path"]))
+        try:
+            getattr(c, src["kind"])(Path(src["path"]))
+        except OSError:
+            pass  # a folder that can't be listed, or one that vanished mid-scan
     return c.build()
 
 
@@ -1698,7 +1784,9 @@ def scan_text(sources, year) -> str:
 
 def render(data: dict, template: Path = TEMPLATE) -> str:
     blob = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    blob = blob.replace("</", "<\\/").replace("<!--", "<\\!--")
+    # < keeps "</script" and "<!--" from ending the script tag early and is still
+    # valid JSON (an escape like "<\!--" is not, and JSON.parse would blank the page).
+    blob = blob.replace("<", "\\u003c")
     html = Path(template).read_text(encoding="utf-8")
     if PLACEHOLDER not in html:
         raise SystemExit(f"template is missing {PLACEHOLDER}")
@@ -1761,6 +1849,9 @@ def main(argv=None):
         "--no-open", action="store_true", help="don't open the result in a browser"
     )
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")  # a terminal that isn't UTF-8
 
     sources = discover_sources()
     if args.sources:
@@ -1787,12 +1878,19 @@ def main(argv=None):
         args.out
         or (downloads if downloads.is_dir() else HOME) / f"agent-wrapd-{args.year}.html"
     ).expanduser()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(data), encoding="utf-8")
-    if args.json:
-        out.with_suffix(".json").write_text(
-            json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+    out = Path(os.path.abspath(out))  # as_uri() below needs an absolute path
+    if out.is_dir():
+        out = out / f"agent-wrapd-{args.year}.html"
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # "replace" turns half an emoji from a log into "?" instead of failing the write
+        out.write_bytes(render(data).encode("utf-8", "replace"))
+        if args.json:
+            out.with_suffix(".json").write_bytes(
+                json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8", "replace")
+            )
+    except OSError as e:
+        sys.exit(f"Can't write {out}: {e.strerror}. Pass --out with a path you can write to.")
 
     t = data["totals"]
     top_project = data["projects"][0]["name"] if data["projects"] else "-"

@@ -145,6 +145,7 @@ body { background: var(--dark); color: var(--paper); font-family: var(--sans); f
 .sb-actions.three { grid-template-columns: repeat(3, 1fr); margin-top: 12px; }
 .sb-actions .btn { padding: 12px 6px 10px; font-size: 13px; text-align: center; white-space: nowrap; }
 .sb-msg { min-height: 1.4em; margin-top: 12px; color: var(--gold); }
+.sb-msg.url { text-transform: none; letter-spacing: 0; user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {
   .slide { justify-content: safe center; padding-top: calc(72px + env(safe-area-inset-top)); }
@@ -230,7 +231,7 @@ const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const abbr = n => {
   n = Number(n) || 0;
   for (const [d, s] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]]) {
-    if (Math.abs(n) >= d) { const v = n / d; return (v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, "")) + s; }
+    if (Math.abs(n) >= d * .9995) { const v = n / d; return (v >= 100 ? v.toFixed(0) : v.toFixed(1).replace(/\.0$/, "")) + s; }
   }
   return String(Math.round(n));
 };
@@ -257,8 +258,8 @@ const ART = {
 };
 const LOGO = `<img src="__DOSU_LOGO__" alt="Dosu">`;
 
-const meter = (filled, n = 20) => {
-  const lit = Math.max(1, Math.min(n, Math.round((filled / 100) * n)));
+const meter = (filled, n = 20, min = 1) => {
+  const lit = Math.max(min, Math.min(n, Math.round((filled / 100) * n)));
   return `<div class="meter" style="--n:${n}">${Array.from({ length: n }, (_, k) => `<i${k < lit ? ` class="lit" style="--k:${k}"` : ""}></i>`).join("")}</div>`;
 };
 
@@ -283,13 +284,13 @@ const book = (D.books || []).find(b => b.title === "War and Peace") || (D.books 
 add("hours", `
   <p class="q in">Your agents worked</p>
   <div class="rule"></div>
-  <div class="big ${int(T.agent_hours).length > 4 ? "md" : ""} in" style="--d:250ms">${int(T.agent_hours)}<span class="unit">hours</span></div>
+  <div class="big ${int(R.agent_hours ?? T.agent_hours).length > 4 ? "md" : ""} in" style="--d:250ms">${int(R.agent_hours ?? T.agent_hours)}<span class="unit">hours</span></div>
   <p class="label in" style="--d:500ms">${abbr(T.tokens)} tokens${book ? `, about ${int(book.copies)} copies of <i>${esc(book.title)}</i>` : ""}.</p>`);
 
 const FIXES = [["static", "Tests and lint"], ["verification", "Runtime checks"], ["prose", "Rule files"], ["review", "You, by hand"]];
 function fixes() {
   const mx = Math.max(1, ...FIXES.map(([k]) => L[k] || 0));
-  return `<div class="fixes in" style="--d:250ms">${FIXES.map(([k, label]) => `<div><span>${label}</span>${meter((100 * (L[k] || 0)) / mx, 16)}<b>${int(L[k] || 0)}</b></div>`).join("")}</div>`;
+  return `<div class="fixes in" style="--d:250ms">${FIXES.map(([k, label]) => `<div><span>${label}</span>${meter((100 * (L[k] || 0)) / mx, 16, L[k] > 0 ? 1 : 0)}<b>${int(L[k] || 0)}</b></div>`).join("")}</div>`;
 }
 
 F.forEach(f => {
@@ -357,7 +358,7 @@ slides.forEach(s => {
   s.seg = prog.appendChild(document.createElement("span"));
 });
 
-let cur = -1, origin = null;
+let cur = -1, origin = null, underTimer = 0;
 function go(i) {
   i = Math.max(0, Math.min(slides.length - 1, i));
   if (i === cur) return;
@@ -368,13 +369,15 @@ function go(i) {
   s.el.style.setProperty("--ox", ox);
   s.el.style.setProperty("--oy", oy);
   slides.forEach(x => x.el.classList.remove("under"));
+  if (prev && prev.el.contains(document.activeElement)) document.activeElement.blur();
   if (prev) { prev.el.classList.add("under"); prev.el.classList.remove("on"); }
   void s.el.offsetWidth;
   s.el.classList.add("on");
   cur = i;
   prog.style.color = s.look.fg;
   slides.forEach((x, k) => x.seg.classList.toggle("done", k <= cur));
-  if (prev) setTimeout(() => { if (slides[cur] !== prev) prev.el.classList.remove("under"); }, reduce ? 0 : 800);
+  clearTimeout(underTimer);
+  if (prev) underTimer = setTimeout(() => { if (slides[cur] !== prev) prev.el.classList.remove("under"); }, reduce ? 0 : 800);
 }
 const next = () => go(cur + 1);
 
@@ -400,7 +403,11 @@ function wrap(ctx, text, max) {
 }
 
 async function drawCard() {
-  await Promise.all(['400 100px "PP Mondwest"', '500 28px "Mona Sans"'].map(f => document.fonts.load(f).catch(() => {})));
+  // A network that blocks dosu.dev can hold font loads open; after 1.5s draw with the fallbacks.
+  await Promise.race([
+    Promise.all(['400 100px "PP Mondwest"', '500 28px "Mona Sans"'].map(f => document.fonts.load(f).catch(() => {}))),
+    new Promise(r => setTimeout(r, 1500)),
+  ]);
   const W = 1080, H = 1350, c = document.createElement("canvas");
   c.width = W; c.height = H;
   const x = c.getContext("2d");
@@ -465,8 +472,16 @@ async function drawCard() {
 
 const box = document.getElementById("sharebox"), msg = box.querySelector(".sb-msg"), primary = box.querySelector('[data-act="primary"]');
 let png = null;
-const say = t => { msg.textContent = t; clearTimeout(say.t); say.t = setTimeout(() => { msg.textContent = ""; }, 2600); };
-const copyText = t => navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject();
+const say = t => { msg.textContent = t; msg.classList.remove("url"); clearTimeout(say.t); say.t = setTimeout(() => { msg.textContent = ""; }, 2600); };
+const showLink = t => { clearTimeout(say.t); msg.textContent = t; msg.classList.add("url"); };
+const copyText = t => (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).catch(() => {
+  const ta = Object.assign(document.createElement("textarea"), { value: t });
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  box.appendChild(ta); ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("copy blocked");
+});
 const shareFile = () => png && new File([png], FILE, { type: "image/png" });
 const canShareFile = () => !!(navigator.canShare && png && navigator.canShare({ files: [shareFile()] }));
 
@@ -480,10 +495,14 @@ async function openShare() {
 }
 
 box.addEventListener("click", e => {
-  if (e.target === box) return box.close();
+  if (e.target === box) {
+    const r = box.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) box.close();
+    return;
+  }
   const act = e.target.closest("[data-act]")?.dataset.act;
-  if (act === "close") box.close();
-  if (!png && act !== "close") return;
+  if (act === "close") return box.close();
+  if ((act === "primary" || act === "download") && !png) return;
   if (act === "primary") {
     if (primary.textContent === "Share image") navigator.share({ files: [shareFile()], text: P.share }).catch(() => {});
     else if (window.ClipboardItem && navigator.clipboard?.write) navigator.clipboard.write([new ClipboardItem({ "image/png": png })]).then(() => say("Image copied. Paste it anywhere"), () => say("Can't copy here. Download it instead"));
@@ -494,7 +513,7 @@ box.addEventListener("click", e => {
     a.href = URL.createObjectURL(png); a.download = FILE; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
-  if (act === "link") copyText(P.url || "").then(() => say("Link copied"), () => say(P.url || ""));
+  if (act === "link") copyText(P.url || "").then(() => say("Link copied"), () => showLink(P.url || ""));
   if (act === "linkedin") window.open(LINKEDIN + encodeURIComponent(P.url || ""), "_blank", "noopener");
   if (act === "x") window.open(XPOST + encodeURIComponent(P.share || ""), "_blank", "noopener");
 });
@@ -504,19 +523,20 @@ stage.addEventListener("click", e => {
   if (e.target.id === "share") openShare();
 });
 addEventListener("keydown", e => {
-  if (box.open) return;
+  if (box.open || e.metaKey || e.ctrlKey || e.altKey) return;
   if ((e.key === "Enter" || e.key === " ") && e.target.closest("button, a")) return;
   if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === "Enter" || e.key === " ") { e.preventDefault(); next(); }
   else if (e.key === "ArrowLeft" || e.key === "PageUp") go(cur - 1);
   else if (e.key === "Home") go(0);
   else if (e.key === "End") go(slides.length - 1);
 });
-let touchX = null;
-stage.addEventListener("touchstart", e => { touchX = e.touches[0].clientX; }, { passive: true });
+let touchX = null, touchY = 0;
+stage.addEventListener("touchstart", e => { touchX = e.touches[0].clientX; touchY = e.touches[0].clientY; }, { passive: true });
+stage.addEventListener("touchcancel", () => { touchX = null; });
 stage.addEventListener("touchend", e => {
   if (touchX == null) return;
-  const dx = e.changedTouches[0].clientX - touchX; touchX = null;
-  if (Math.abs(dx) > 50) { e.preventDefault(); origin = [dx < 0 ? "100%" : "0%", e.changedTouches[0].clientY + "px"]; if (dx < 0) next(); else go(cur - 1); }
+  const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY; touchX = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > 1.5 * Math.abs(dy)) { e.preventDefault(); origin = [dx < 0 ? "100%" : "0%", e.changedTouches[0].clientY + "px"]; if (dx < 0) next(); else go(cur - 1); }
 });
 
 /* the card is sized in CSS; on very short screens (a phone on its side with the browser's bars showing) shrink it the rest of the way */
