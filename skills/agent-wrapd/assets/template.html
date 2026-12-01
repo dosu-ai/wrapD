@@ -245,7 +245,6 @@ const LOOKS = {
   intro:   { bg: "var(--dark)", fg: "var(--paper)", muted: "rgba(244,241,230,.7)", rule: "var(--gold)", accent: "var(--gold)" },
   hours:   { bg: "var(--night)", fg: "var(--paper)", muted: "rgba(244,241,230,.7)", rule: "var(--gold)", accent: "var(--gold)", art: "skyline" },
   babysit: { bg: "var(--dark)", fg: "var(--paper)", muted: "rgba(244,241,230,.62)", rule: "var(--gold)", accent: "var(--pink)" },
-  quick:   { bg: "var(--pink)", fg: "var(--pink-text)", muted: "rgba(57,0,56,.75)", rule: "var(--pink-text)", accent: "var(--pink-text)" },
   verify:  { bg: "var(--cream)", fg: "var(--ink)", muted: "rgba(28,28,28,.7)", rule: "var(--gold-dark)", accent: "var(--ink)" },
   trust:   { bg: "var(--night)", fg: "var(--paper)", muted: "rgba(244,241,230,.7)", rule: "var(--gold)", accent: "var(--gold)" },
   line:    { bg: "var(--gold)", fg: "var(--ink)", muted: "rgba(28,28,28,.75)", rule: "var(--ink)", accent: "var(--ink)" },
@@ -266,7 +265,6 @@ const meter = (filled, n = 20, min = 1) => {
 /* what D thinks about each factor */
 const NOTES = {
   babysit: "You hover when you can't tell how it's going. Give the agent a way to check itself and you can look away.",
-  quick: "The next agent copies whatever fix you accept. The real fix now costs one more prompt.",
   verify: "Let a test say it's done. It's cheaper than reading the diff yourself.",
   trust: "A lint rule catches it every time. A correction you type lasts one session.",
   line: "More agents only help when each one can finish without you.",

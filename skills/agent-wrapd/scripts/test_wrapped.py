@@ -485,7 +485,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("rage share of messages", moody["style"]["rage"], round(100 / 4, 1))
 
 
-# Factory floor: the five factors and the profile read built from them.
+# Factory floor: the four factors and the profile read built from them.
 def factory_fixture(root):
     def row(sid, minute, kind, content, mid=None):
         r = {
@@ -586,9 +586,14 @@ with tempfile.TemporaryDirectory() as tmp:
     plant = wrapped.collect(tmp / "claude", tmp / "nope", 2026)
     f = {x["key"]: x for x in plant["factors"]}
     check(
-        "five factors in order",
+        "four factors in order",
         list(f),
-        ["babysit", "quick", "verify", "trust", "line"],
+        ["babysit", "verify", "trust", "line"],
+    )
+    check(
+        "quick fixes are still measured, off the story",
+        (plant["quick_fixes"]["key"], 0 <= plant["quick_fixes"]["score"] <= 100),
+        ("quick", True),
     )
     check("scores are 0-100", all(0 <= x["score"] <= 100 for x in f.values()), True)
     check(
@@ -596,7 +601,11 @@ with tempfile.TemporaryDirectory() as tmp:
         plant["layers"],
         {"codebase": 2, "static": 1, "verification": 1, "prose": 1, "review": 1},
     )
-    check("quick-fix asks", (f["quick"]["count"], f["quick"]["root"]), (1, 1))
+    check(
+        "quick-fix asks",
+        (plant["quick_fixes"]["count"], plant["quick_fixes"]["root"]),
+        (1, 1),
+    )
     check("one of two editing sessions ran a check", f["verify"]["score"], 50)
     check("two sessions in the same ten minutes", f["line"]["peak"], 2)
     check("median unattended stretch, in minutes", f["babysit"]["leash"], 1.0)
@@ -687,8 +696,7 @@ def edit(path, old, new):
 
 
 def quick_factor(claude, codex):
-    data = wrapped.collect(claude, codex, 2026)
-    return next(f for f in data["factors"] if f["key"] == "quick")
+    return wrapped.collect(claude, codex, 2026)["quick_fixes"]
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -858,7 +866,7 @@ with tempfile.TemporaryDirectory() as tmp:
 def scored(**kw):
     return [
         {"key": k, "score": kw.get(k, 50)}
-        for k in ("babysit", "quick", "verify", "trust", "line")
+        for k in ("babysit", "verify", "trust", "line")
     ]
 
 
@@ -878,8 +886,8 @@ check(
 check("weakest factor gets the tip", hands_off["try"], wrapped.TIPS["verify"])
 check(
     "article",
-    wrapped.profile(scored(quick=5), recap)["share"].startswith(
-        "I'm a Duct Tape Specialist"
+    wrapped.profile(scored(babysit=5), recap)["share"].startswith(
+        "I'm a Shift Supervisor"
     ),
     True,
 )
@@ -887,6 +895,20 @@ check(
     "an before a vowel",
     wrapped.profile(scored(verify=3), recap)["share"].startswith(
         "I'm an Express Shipper"
+    ),
+    True,
+)
+check(
+    "quick fixes pick no archetype or tip",
+    ("quick" in {k for k, _ in wrapped.ARCHETYPES}, "quick" in wrapped.TIPS),
+    (False, False),
+)
+check(
+    "every factor has both archetypes and a tip",
+    all(
+        (k, hi) in wrapped.ARCHETYPES and k in wrapped.TIPS
+        for k, *_ in wrapped.FACTORS
+        for hi in (False, True)
     ),
     True,
 )

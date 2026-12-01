@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Agent Wrap'D: read a year of local coding-agent sessions and score how you run
-your agents on five factors (babysitting, quick fixes, verification, where your
-rules live, how many agents you run at once), hosted by D.
+your agents on four factors (babysitting, verification, where your rules live,
+how many agents you run at once), hosted by D. Quick fixes are still measured
+and land in --json, but no longer score or shape the story.
 
 Usage:
     wrapped.py --scan
@@ -171,7 +172,7 @@ TIMESTAMP = re.compile(r'"timestamp":"([^"]+)"')
 MIN_TOOL_CALLS = 50  # least reliable tool needs at least this many calls
 
 # What you ask for, in English, Spanish, Portuguese, French and German. Words only
-# nudge the quick-fix factor; what the agent did to a failing check decides it.
+# nudge the quick-fix score; what the agent did to a failing check decides it.
 QUICK_FIX = re.compile(
     r"\b(quick(est)? (fix|hack|patch)|smallest (possible )?(change|fix|diff)|minimal (change|fix|diff|patch)|"
     r"simplest (fix|change)|just make (it|them|the tests?|the build|ci) (work|pass|green)|band-?aid|workaround|"
@@ -1377,7 +1378,7 @@ class Collector:
         ]
         longest = max(mains, key=lambda s: s.active, default=None)
 
-        factors = self._factors(driven, style, agent_side)
+        factors, quick_fixes = self._factors(driven, style, agent_side)
         # What you spent on your agents, for the closing card: words you sent, words of
         # context you wrote to open a session, and times you stepped in by hand.
         recap = {
@@ -1460,13 +1461,16 @@ class Collector:
                 for k in ("codebase", "static", "verification", "prose", "review")
             },
             "factors": factors,
+            # Measured but off the story for now: no slide, archetype or tip.
+            "quick_fixes": quick_fixes,
             "profile": profile(factors, recap),
             "recap": recap,
             "projects": projects,
             "top_sessions": top_sessions,
         }
 
-    def _factors(self, driven, style, side) -> list:
+    def _factors(self, driven, style, side) -> tuple:
+        """The scored factors, in story order, and the quick-fix read on its own."""
         g = lambda k: style.get(k) or 0
 
         def rel(k, value=None):
@@ -1577,8 +1581,9 @@ class Collector:
                 ],
             },
         }
-        return [
-            {
+
+        def factor(k, n, q, lo, hi):
+            return {
                 "key": k,
                 "name": n,
                 "question": q,
@@ -1587,8 +1592,8 @@ class Collector:
                 "score": round(100 * score[k]),
                 **facts[k],
             }
-            for k, n, q, lo, hi in FACTORS
-        ]
+
+        return [factor(*f) for f in FACTORS], factor(*QUICK_FIXES)
 
     @staticmethod
     def _session_style(s: Session) -> dict:
@@ -1611,11 +1616,10 @@ class Collector:
         return {"type": kind, "minutes": minutes}
 
 
-# ---------- the factory floor: five factors and the profile read ----------
+# ---------- the factory floor: four factors and the profile read ----------
 
 FACTORS = [  # key, name, question, low end, high end
     ("babysit", "Babysitting", "Do you babysit your agents?", "Hovering", "Hands-off"),
-    ("quick", "Quick fixes", "Do you ask for the quick fix?", "Band-aid", "Root cause"),
     ("verify", "Verification", "Do your agents prove it works?", "Ship it", "Prove it"),
     ("trust", "Trust", "Where does your trust come from?", "Say it again", "Encode it"),
     (
@@ -1626,14 +1630,22 @@ FACTORS = [  # key, name, question, low end, high end
         "Full line",
     ),
 ]
+# Still computed and written to --json as "quick_fixes", but off the story: it gets
+# no slide and never picks the archetype or the tip. Move it back into FACTORS (with
+# an archetype pair and a tip) to bring it back.
+QUICK_FIXES = (
+    "quick",
+    "Quick fixes",
+    "Do you ask for the quick fix?",
+    "Band-aid",
+    "Root cause",
+)
 ARCHETYPES = {  # (factor, leans high) -> name, one line
     ("babysit", False): (
         "Shift Supervisor",
         "I stand next to the line and watch every weld",
     ),
     ("babysit", True): ("Night Shift Manager", "I start the line and go home"),
-    ("quick", False): ("Duct Tape Specialist", "if it holds, it ships"),
-    ("quick", True): ("Root Cause Analyst", "I don't patch what I don't understand"),
     ("verify", False): ("Express Shipper", "my agents say done and I believe them"),
     ("verify", True): ("Quality Inspector", "nothing leaves my floor untested"),
     ("trust", False): ("Broken Record", "I say it again until it sticks"),
@@ -1643,7 +1655,6 @@ ARCHETYPES = {  # (factor, leans high) -> name, one line
 }
 TIPS = {
     "babysit": "Give one agent a clear goal and a way to check its work, then leave it alone for twenty minutes.",
-    "quick": "Next time something breaks, ask for the root cause. The next agent copies whatever fix you accept.",
     "verify": "Make your agents run the tests before they tell you they're done.",
     "trust": "Take the correction you repeat most and turn it into a lint rule or a test.",
     "line": "Try two agents at once, each in its own worktree.",
