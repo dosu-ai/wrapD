@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Agent Wrap'D: read a year of local coding-agent sessions and score how you run
 your agents on four factors (babysitting, verification, where your rules live,
-how many agents you run at once), hosted by D. Quick fixes are still measured
-and land in --json, but no longer score or shape the story.
+how many agents you run at once), plus a custom signature move and
+retention coverage check, hosted by D. Quick fixes are still measured and land
+in --json, but no longer score or shape the story.
 
 Usage:
     wrapped.py --scan
+    wrapped.py --brief [--sources ID,..] [--projects A,.. | --exclude-projects A,..]
+               [--private] [--year YYYY]
     wrapped.py [--sources ID,..] [--projects A,.. | --exclude-projects A,..]
-               [--private] [--year YYYY] [--out PATH] [--no-open] [--json]
+               [--private] [--year YYYY] [--signature-move TEXT]
+               [--signature-move-note TEXT] [--out PATH] [--no-open] [--json]
 
 Prints the output path and a one-line summary so the calling agent spends
 almost no tokens.
@@ -567,6 +571,48 @@ def nlines(s) -> int:
     return s.count("\n") + 1 if isinstance(s, str) and s else 0
 
 
+CATCHPHRASE_SKIP = {
+    "y",
+    "n",
+    "ok",
+    "okay",
+    "yes",
+    "no",
+    "k",
+    "hi",
+    "hey",
+    "hello",
+    "test",
+    "help",
+}
+CATCHPHRASE_CODE = re.compile(r"https?://|[/{}\[\]=<>`\\]|@\S+|\.\w{1,4}\b")
+
+
+def extract_catchphrases(driven, limit: int = 5) -> list:
+    """Most-repeated short human prompts (1-6 words) — coding-agent prompt tics."""
+    counts = Counter()
+    total_turns = 0
+    for s in driven:
+        for t in s.turns:
+            total_turns += 1
+            raw = t.strip()
+            if not raw or "\n" in raw or len(raw) > 48 or CATCHPHRASE_CODE.search(raw):
+                continue
+            norm = re.sub(r"\s+", " ", re.sub(r"^[\W_]+|[\W_]+$", "", raw)).lower()
+            words = norm.split()
+            if not (1 <= len(words) <= 6) or len(norm) < 3 or norm.isdigit():
+                continue
+            if norm in CATCHPHRASE_SKIP:
+                continue
+            counts[norm] += 1
+    min_count = 3 if total_turns >= 60 else 2
+    return [
+        {"text": phrase, "count": n}
+        for phrase, n in counts.most_common(limit)
+        if n >= min_count
+    ]
+
+
 # ---------- the collector ----------
 
 
@@ -695,6 +741,7 @@ class Collector:
         self.check_calls: dict[str, Session] = {}
         self.check_kind: dict[str, str] = {}
         self.first_seen: dict[str, datetime] = {}
+        self.last_seen: dict[str, datetime] = {}
         self.layers = Counter()
         self.check_runs = 0
         self.slots = defaultdict(set)  # ten-minute slot -> sessions active in it
@@ -725,6 +772,8 @@ class Collector:
     def mark_source(self, agent, ts):
         if agent not in self.first_seen or ts < self.first_seen[agent]:
             self.first_seen[agent] = ts
+        if agent not in self.last_seen or ts > self.last_seen[agent]:
+            self.last_seen[agent] = ts
 
     def add_tokens(self, s: Session, ts, n, model):
         n = as_count(n)
@@ -1390,17 +1439,50 @@ class Collector:
         }
         lines_added = sum(v[0] for v in self.p_lines.values())
         lines_removed = sum(v[1] for v in self.p_lines.values())
-        return {
+        first_all = min(self.first_seen.values(), default=None)
+        last_all = max(self.last_seen.values(), default=None)
+        span_days = (
+            (last_all.date() - first_all.date()).days + 1
+            if first_all and last_all
+            else 0
+        )
+        elapsed_days = (
+            (last_all.date() - date(self.year, 1, 1)).days + 1 if last_all else 0
+        )
+        claude_first = self.first_seen.get("Claude Code")
+        claude_last = self.last_seen.get("Claude Code")
+        coverage = {
+            "since": first_all.date().isoformat() if first_all else None,
+            "until": last_all.date().isoformat() if last_all else None,
+            "span_days": span_days,
+            "elapsed_days": elapsed_days,
+            "truncated": bool(
+                first_all
+                and last_all
+                and span_days < 180
+                and (elapsed_days - span_days) >= 30
+            ),
+            "claude_since": claude_first.date().isoformat() if claude_first else None,
+            "claude_span_days": (
+                (claude_last.date() - claude_first.date()).days + 1
+                if claude_first and claude_last
+                else 0
+            ),
+        }
+        catchphrases = extract_catchphrases(driven)
+        data = {
             "year": self.year,
             "sources": [
                 {
                     "agent": a,
                     "tokens": self.agent_tokens[a],
                     "since": self.first_seen[a].date().isoformat(),
+                    "until": self.last_seen[a].date().isoformat(),
                     "sessions": sum(1 for s in mains if s.agent == a),
                 }
                 for a in sorted(self.first_seen)
             ],
+            "coverage": coverage,
             "totals": {
                 "tokens": total_tokens,
                 "sessions": len(mains),
@@ -1456,6 +1538,7 @@ class Collector:
             "style": style,
             "typical": TYPICAL,
             "agent_side": agent_side,
+            "catchphrases": catchphrases,
             "layers": {
                 k: self.layers[k]
                 for k in ("codebase", "static", "verification", "prose", "review")
@@ -1468,6 +1551,8 @@ class Collector:
             "projects": projects,
             "top_sessions": top_sessions,
         }
+        data["signature_move"] = default_signature_move(data)
+        return data
 
     def _factors(self, driven, style, side) -> tuple:
         """The scored factors, in story order, and the quick-fix read on its own."""
@@ -1558,7 +1643,7 @@ class Collector:
             },
             "verify": {
                 "hero": f"{round(100 * score['verify'])}%" if edited else "-",
-                "label": "of your sessions that changed code also ran tests, lint or a type check",
+                "label": "of your sessions that changed code also ran tests, lint, or a type check",
                 "evidence": [
                     f"{plural(self.check_runs, 'check run')} across {plural(len(edited), 'session')} that changed code.",
                 ],
@@ -1567,8 +1652,8 @@ class Collector:
                 "hero": f"{static:,}",
                 "label": "edits to tests and lint or type config",
                 "evidence": [
-                    f"{plural(prose, 'edit')} to AGENTS.md, skills and rule files.",
-                    f"{plural(review, 'time')} you stepped in yourself: a correction, an interrupt or a rejected tool call.",
+                    f"{plural(prose, 'edit')} to AGENTS.md, skills, and rule files.",
+                    f"{plural(review, 'time')} you stepped in yourself with a correction, an interrupt, or a rejected tool call.",
                 ],
             },
             "line": {
@@ -1643,15 +1728,36 @@ QUICK_FIXES = (
 ARCHETYPES = {  # (factor, leans high) -> name, one line
     ("babysit", False): (
         "Shift Supervisor",
-        "I stand next to the line and watch every weld",
+        "standing over the terminal, watching every tool call",
     ),
-    ("babysit", True): ("Night Shift Manager", "I start the line and go home"),
-    ("verify", False): ("Express Shipper", "my agents say done and I believe them"),
-    ("verify", True): ("Quality Inspector", "nothing leaves my floor untested"),
-    ("trust", False): ("Broken Record", "I say it again until it sticks"),
-    ("trust", True): ("Toolmaker", "I build jigs so the line can't get it wrong"),
-    ("line", False): ("Craftsperson", "one bench, one agent, full attention"),
-    ("line", True): ("Plant Manager", "I run more lines than I can watch"),
+    ("babysit", True): (
+        "Night Shift Manager",
+        "kicks off a prompt and walks away",
+    ),
+    ("verify", False): (
+        "Express Shipper",
+        "agent says done, straight to merge",
+    ),
+    ("verify", True): (
+        "Quality Inspector",
+        "no diff merges without green checks",
+    ),
+    ("trust", False): (
+        "Broken Record",
+        "repeating the same repo rules every session",
+    ),
+    ("trust", True): (
+        "Toolmaker",
+        "turns every repeated mistake into a lint rule or test",
+    ),
+    ("line", False): (
+        "Craftsperson",
+        "one repo, one agent, eyes on the diff",
+    ),
+    ("line", True): (
+        "Plant Manager",
+        "running more agent tabs than anyone can track",
+    ),
 }
 TIPS = {
     "babysit": "Give one agent a clear goal and a way to check its work, then leave it alone for twenty minutes.",
@@ -1681,8 +1787,240 @@ def profile(factors: list, recap: dict) -> dict:
         "factor": strongest["key"],
         "try": TIPS[weakest["key"]],
         "url": url,
-        "share": f"I'm {article} {name}: {line}. What's yours? {url}",
+        "share": f"I'm {article} {name}, {line}. What's yours? {url}",
     }
+
+
+def _clean_text(text: str, limit: int) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) >= 2 and s[0] in '"“' and s[-1] in '"”':
+        s = s[1:-1].strip()
+    if len(s) > limit:
+        s = s[: limit - 1].rstrip(" ,;:-") + "…"
+    return s
+
+
+def default_signature_move(data: dict) -> dict:
+    """Fallback signature move when --signature-move isn't supplied by the calling agent."""
+    style = data.get("style") or {}
+    side = data.get("agent_side") or {}
+    factors = {f["key"]: f for f in data.get("factors") or []}
+    phrases = data.get("catchphrases") or []
+    recap = data.get("recap") or {}
+
+    night = style.get("night") or 0
+    weekend = style.get("weekend") or 0
+    polite = style.get("polite") or 0
+    rage = side.get("rage") or 0
+    interrupts = style.get("interrupts") or 0
+    peak = (factors.get("line") or {}).get("peak") or 0
+    longest = recap.get("longest_run_minutes") or 0
+
+    candidates = []
+    if peak >= 5:
+        candidates.append(
+            (
+                peak * 6,
+                f"Running {peak} agents at once and forgetting which tab is which",
+                f"You peaked at {peak} sessions active in the same ten minutes.",
+            )
+        )
+    if night >= 20:
+        candidates.append(
+            (
+                night * 1.5,
+                "Kicking off late-night sessions after 10 PM",
+                f"{night:.0f}% of your tokens burned between 10 PM and 5 AM.",
+            )
+        )
+    if rage >= 8:
+        candidates.append(
+            (
+                rage * 3,
+                f"Pushing back on your agent {plural(rage, 'time')} and staying in the session",
+                f"You sent {plural(rage, 'frustrated prompt')} across your sessions.",
+            )
+        )
+    if polite >= 25:
+        candidates.append(
+            (
+                polite * 1.2,
+                "Saying 'please' and 'thanks' to a terminal window",
+                f"You were polite in {polite:.0f}% of your messages.",
+            )
+        )
+    if weekend >= 25:
+        candidates.append(
+            (
+                weekend * 1.2,
+                "Treating Saturday and Sunday as ship days",
+                f"{weekend:.0f}% of your sessions started on a weekend.",
+            )
+        )
+    if longest >= 60:
+        candidates.append(
+            (
+                min(longest, 180) * 0.4,
+                f"Dropping a prompt and walking away for {fmt_minutes(longest)}",
+                f"Your longest unattended agent stretch ran {fmt_minutes(longest)}.",
+            )
+        )
+    if interrupts >= 25:
+        candidates.append(
+            (
+                min(interrupts, 200) * 0.35,
+                "Hitting Escape mid-run",
+                f"You interrupted an agent mid-run {plural(interrupts, 'time')}.",
+            )
+        )
+    if phrases and phrases[0]["count"] >= 5:
+        top = phrases[0]
+        candidates.append(
+            (
+                min(top["count"], 60) * 0.9,
+                f"Typing '{top['text']}' until it ships",
+                f"You sent '{top['text']}' {plural(top['count'], 'time')} across your sessions.",
+            )
+        )
+
+    if candidates:
+        _, title, note = max(candidates, key=lambda x: x[0])
+    else:
+        totals = data.get("totals") or {}
+        sessions = totals.get("sessions", 0)
+        prompts = totals.get("prompts", 0)
+        hours = recap.get("agent_hours", 0)
+        title = (
+            f"Logging {plural(hours, 'agent hour')} across {plural(sessions, 'session')}"
+            if hours >= 1
+            else f"Running {plural(sessions, 'agent session')} and {plural(prompts, 'prompt')}"
+        )
+        note = (
+            f"Your agents logged {plural(hours, 'hour')} across "
+            f"{plural(sessions, 'session')} and {plural(prompts, 'prompt')}."
+        )
+    return {"title": title, "note": note, "custom": False}
+
+
+def apply_signature_move(data: dict, title=None, note=None) -> dict:
+    """Attach a custom signature move (from the local agent) and refresh the X share text."""
+    move = dict(data.get("signature_move") or default_signature_move(data))
+    if title:
+        cleaned = _clean_text(title, 110)
+        if cleaned:
+            move["title"] = cleaned
+            move["custom"] = True
+            move["note"] = _clean_text(note, 180) if note else ""
+    elif note:
+        move["note"] = _clean_text(note, 180)
+    data["signature_move"] = move
+    if move.get("custom") and data.get("profile"):
+        p = data["profile"]
+        cov = data.get("coverage") or {}
+        article = "an" if p["name"][:1] in "AEIOU" else "a"
+        span = (
+            f" from {cov['span_days']} days of logs"
+            if cov.get("truncated") and cov.get("span_days")
+            else ""
+        )
+        quoted = move["title"].replace('"', "'").rstrip(".")
+        p["share"] = (
+            f'My coding agents named me {article} {p["name"]}{span}, and my signature move is '
+            f'"{quoted}." What\'s yours? {p["url"]}'
+        )
+    return data
+
+
+def _fmt_hour(h: int) -> str:
+    return "12 AM" if h == 0 else "12 PM" if h == 12 else f"{h} AM" if h < 12 else f"{h - 12} PM"
+
+
+def brief_text(data: dict) -> str:
+    """Compact behavioral brief (~30 lines) so the calling agent can write one
+    oddly specific, work-safe signature move without reading raw logs."""
+    t = data.get("totals") or {}
+    s = data.get("style") or {}
+    side = data.get("agent_side") or {}
+    cov = data.get("coverage") or {}
+    recap = data.get("recap") or {}
+    p = data.get("profile") or {}
+    priv = bool(data.get("private"))
+
+    hour_toks = (data.get("hours") or {}).get("tokens") or []
+    peak_hr = (
+        _fmt_hour(max(range(len(hour_toks)), key=lambda i: hour_toks[i]))
+        if any(hour_toks)
+        else "-"
+    )
+    lines = [
+        f"Agent Wrap'D {data.get('year')} behavioral brief for {data.get('name', 'user')}"
+        + (" (--private)" if priv else ""),
+        f"Totals: {t.get('sessions', 0):,} sessions ({t.get('driven', 0):,} hand-driven, "
+        f"{t.get('automated', 0):,} automated), {t.get('subagents', 0):,} subagents, "
+        f"{recap.get('agent_hours', 0):,} agent hours, {abbr(t.get('tokens', 0))} tokens",
+        f"Coverage: {cov.get('since') or '-'} to {cov.get('until') or '-'} "
+        f"({cov.get('span_days', 0)} days; truncated={cov.get('truncated', False)})",
+        f"Archetype: {p.get('name', '-')} ({p.get('line', '-')})",
+        "Factors: "
+        + " | ".join(
+            f"{f['name']} {f['score']}/100 ({f['hero']})"
+            for f in data.get("factors") or []
+        ),
+        f"Habits: peak hour {peak_hr}, night {s.get('night', 0)}%, weekend {s.get('weekend', 0)}%, "
+        f"polite {s.get('polite', 0)}%, one-shot {s.get('oneshot', 0)}%, "
+        f"corrections {s.get('corr', 0)}%, interrupts {s.get('interrupts', 0)}, "
+        f"rejections {side.get('rejections', 0)}, rage prompts {side.get('rage', 0)}",
+    ]
+    lr = side.get("longest_run")
+    if lr:
+        proj_part = "" if priv else f" on {lr['project']}"
+        lines.append(
+            f"Longest unattended run: {fmt_minutes(lr['minutes'])} ({lr['tools']} tool calls{proj_part})"
+        )
+    flaky = side.get("least_reliable")
+    if flaky:
+        lines.append(
+            f"Flakiest tool: {flaky['name']} ({flaky['rate']}% error rate across {flaky['calls']:,} calls)"
+        )
+    if data.get("session_types"):
+        top_st = ", ".join(
+            f"{x['name']} ({x['share']}%)" for x in data["session_types"][:3]
+        )
+        lines.append(f"Session styles: {top_st}")
+    if data.get("genres"):
+        top_g = ", ".join(f"{x['name']} ({x['share']}%)" for x in data["genres"][:3])
+        lines.append(f"Task genres: {top_g}")
+    if data.get("skills"):
+        top_sk = ", ".join(f"{x['name']} ({x['uses']}x)" for x in data["skills"][:4])
+        lines.append(f"Top skills: {top_sk}")
+    if data.get("catchphrases"):
+        cp = ", ".join(
+            f'"{x["text"]}" ({x["count"]}x)' for x in data["catchphrases"][:5]
+        )
+        lines.append(f"Repeated short prompts: {cp}")
+    if data.get("streak") and data["streak"].get("days"):
+        st = data["streak"]
+        lines.append(f"Longest streak: {st['days']} days ({st['start']} to {st['end']})")
+    if not priv:
+        if data.get("projects"):
+            projs = ", ".join(
+                f"{x['name']} ({x['sessions']}s, {x['hours']}h)"
+                for x in data["projects"][:6]
+            )
+            lines.append(f"Top projects: {projs}")
+        titles = [
+            x["title"]
+            for x in data.get("top_sessions") or []
+            if x.get("title") and x["title"] != "Untitled session"
+        ]
+        if titles:
+            lines.append("Notable session titles:")
+            for ti in titles[:5]:
+                lines.append(f"  - {ti}")
+    lines.append(
+        'Pass --signature-move "<title>" --signature-move-note "<one-line receipt>" on the final run.'
+    )
+    return "\n".join(lines)
 
 
 def discover_sources(home: Path = HOME) -> list:
@@ -1817,7 +2155,7 @@ def first_name() -> str:
     return ((m.group(1) if m else "").split() or [os.environ.get("USER", "there")])[0]
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1829,6 +2167,11 @@ def main(argv=None):
         "--scan",
         action="store_true",
         help="list sources and projects with counts only, then exit",
+    )
+    ap.add_argument(
+        "--brief",
+        action="store_true",
+        help="print a compact behavioral brief (for writing a signature move), then exit",
     )
     ap.add_argument(
         "--sources",
@@ -1844,7 +2187,27 @@ def main(argv=None):
     ap.add_argument(
         "--private",
         action="store_true",
-        help="hide session titles, file names and branches",
+        help="hide session titles, file names, and branches",
+    )
+    ap.add_argument(
+        "--signature-move",
+        help="custom signature move phrase to show in the wrap",
+    )
+    ap.add_argument(
+        "--signature-move-note",
+        help="optional one-line receipt explaining the signature move",
+    )
+    ap.add_argument(
+        "--trophy",
+        dest="signature_move",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
+    )
+    ap.add_argument(
+        "--trophy-note",
+        dest="signature_move_note",
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     ap.add_argument(
         "--out",
@@ -1859,7 +2222,11 @@ def main(argv=None):
     ap.add_argument(
         "--no-open", action="store_true", help="don't open the result in a browser"
     )
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")  # a terminal that isn't UTF-8
@@ -1883,6 +2250,11 @@ def main(argv=None):
     name = args.name or first_name()
     data["name"] = name[:1].upper() + name[1:]
     data["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if args.brief:
+        print(brief_text(data))
+        return
+    if args.signature_move or args.signature_move_note:
+        apply_signature_move(data, args.signature_move, args.signature_move_note)
 
     downloads = HOME / "Downloads"
     out = Path(

@@ -963,7 +963,7 @@ check(
 )
 # Besides the fonts, the only URLs are links, opened only when clicked.
 check(
-    "page references no external URL but dosu.dev",
+    "page references only expected external URLs",
     sorted(set(re.findall(r"https?://(?!www\.w3\.org/2000/svg)[^\s\"'<>;]+", page))),
     [
         "https://dosu.dev",
@@ -971,10 +971,91 @@ check(
         "https://dosu.dev/?utm_source=wrapd&utm_medium=wrap&utm_content=pitch",
         "https://dosu.dev/fonts/PPMondwest-Regular.woff2",
         "https://dosu.dev/fonts/mona-sans-latin.woff2",
+        "https://github.com/dosu-ai/seshi",
         "https://www.linkedin.com/sharing/share-offsite/?url=",
         "https://x.com/intent/post?text=",
     ],
 )
+
+# Coverage, catchphrases, behavioral brief, and custom signature move.
+check("coverage tracks date span", plant["coverage"]["span_days"], 1)
+check("coverage detects late-year truncation", plant["coverage"]["truncated"], True)
+check(
+    "default signature move is present",
+    bool(plant["signature_move"]["title"]),
+    True,
+)
+check(
+    "default signature move is an action phrase under 85 chars",
+    not plant["signature_move"]["title"].startswith("Most Likely")
+    and len(plant["signature_move"]["title"]) < 85,
+    True,
+)
+brief_pub = wrapped.brief_text({**plant, "name": "Taylor"})
+check("brief includes archetype", plant["profile"]["name"] in brief_pub, True)
+check("brief names --signature-move", "--signature-move" in brief_pub, True)
+brief_priv = wrapped.brief_text(wrapped.redact({**every, "name": "Taylor"}))
+check(
+    "private brief hides session titles",
+    "garden beds" in brief_priv or "Fix login" in brief_priv,
+    False,
+)
+custom = wrapped.apply_signature_move(
+    json.loads(json.dumps(plant)),
+    'Asking "Where We At"',
+    "Peak coding hour: 12 PM.",
+)
+check(
+    "custom signature move preserves trailing inner quote",
+    custom["signature_move"]["title"],
+    'Asking "Where We At"',
+)
+check(
+    "custom signature move updates X share copy",
+    "signature move is" in custom["profile"]["share"]
+    and "Where We At" in custom["profile"]["share"],
+    True,
+)
+check(
+    "custom signature move keeps share URL safe",
+    custom["profile"]["url"],
+    plant["profile"]["url"],
+)
+parser = wrapped.build_parser()
+sig_args = parser.parse_args(
+    [
+        "--signature-move",
+        "Hitting Escape mid-run",
+        "--signature-move-note",
+        "42 interrupts.",
+    ]
+)
+check(
+    "signature-move flags map cleanly",
+    (sig_args.signature_move, sig_args.signature_move_note),
+    ("Hitting Escape mid-run", "42 interrupts."),
+)
+alias_args = parser.parse_args(
+    ["--trophy", "Hitting Escape mid-run", "--trophy-note", "42 interrupts."]
+)
+check(
+    "hidden alias maps to signature_move",
+    (alias_args.signature_move, alias_args.signature_move_note, "--trophy" in parser.format_help()),
+    ("Hitting Escape mid-run", "42 interrupts.", False),
+)
+
+with tempfile.TemporaryDirectory() as tmp:
+    claude_session(
+        Path(tmp),
+        "cp1",
+        [("user", "ship it"), ("user", "ship it"), ("user", "ship it"), ("user", "yes")],
+    )
+    cp_data = wrapped.collect(Path(tmp), Path(tmp) / "none", 2026)
+    check(
+        "catchphrases pick up repeated short prompts and skip filler",
+        cp_data["catchphrases"],
+        [{"text": "ship it", "count": 3}],
+    )
 
 check("abbr T", wrapped.abbr(1_700_000_000_000), "1.7T")
 check("abbr B", wrapped.abbr(8_400_000_000), "8.4B")
