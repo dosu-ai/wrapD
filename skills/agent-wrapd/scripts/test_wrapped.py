@@ -995,6 +995,18 @@ brief_pub = wrapped.brief_text({**plant, "name": "Taylor"})
 check("brief includes archetype", plant["profile"]["name"] in brief_pub, True)
 check("brief names --signature-move", "--signature-move" in brief_pub, True)
 brief_priv = wrapped.brief_text(wrapped.redact({**every, "name": "Taylor"}))
+# Only the repeated prompt qualifies, so the public fallback quotes it.
+tic = {"catchphrases": [{"text": "fix the garden login", "count": 9}]}
+tic["signature_move"] = wrapped.default_signature_move(tic)
+check("public fallback quotes the repeated prompt", "garden" in tic["signature_move"]["title"], True)
+tic_priv = wrapped.redact(tic)
+check("private drops repeated prompts", tic_priv["catchphrases"], [])
+check(
+    "private fallback signature move skips prompt text",
+    "garden" in tic_priv["signature_move"]["title"] + tic_priv["signature_move"]["note"],
+    False,
+)
+check("private brief skips repeated prompts", "garden" in wrapped.brief_text({**tic_priv, "name": "Taylor"}), False)
 check(
     "private brief hides session titles",
     "garden beds" in brief_priv or "Fix login" in brief_priv,

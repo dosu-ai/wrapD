@@ -2090,10 +2090,15 @@ def collect(claude_dir, codex_dir, year, cursor_dir=None) -> dict:
 
 
 def redact(data: dict) -> dict:
-    """--private: drop session titles, file names and branches, which can quote
-    prompts or reveal work in progress if the story is shared."""
+    """--private: drop session titles, file names, branches and repeated prompts,
+    which can quote prompts or reveal work in progress if the story is shared."""
     data = json.loads(json.dumps(data))
     data["private"] = True
+    # Repeated prompts are the user's own words, and the fallback signature move
+    # can quote one, so clear them and pick the fallback again without them.
+    data["catchphrases"] = []
+    if not (data.get("signature_move") or {}).get("custom"):
+        data["signature_move"] = default_signature_move(data)
     for x in data.get("top_sessions") or []:
         h, m = divmod(x.get("minutes") or 0, 60)
         x["title"] = (

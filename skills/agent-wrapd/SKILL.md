@@ -22,7 +22,7 @@ A local Python script precomputes the stats and renders a fixed HTML template, s
 2. Unless the user told you what to include, ask once in a single question, using your multiple-choice question tool if available, with everything selected as the default:
    - which accounts or agents to include
    - all projects, selected projects, or all except excluded projects, listing the project names from the scan
-   - whether they plan to share the output, recommending `--private` so the script hides session titles, file names, and branches
+   - whether they plan to share the output, recommending `--private` so the script hides session titles, file names, branches, and repeated prompts
 
 3. Pull the compact behavioral brief of around 30 lines, with no raw transcripts:
 
