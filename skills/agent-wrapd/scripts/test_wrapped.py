@@ -1004,6 +1004,52 @@ with tempfile.TemporaryDirectory() as cfg:
         2026,
     )
     check("empty config dirs don't set retention", empty["coverage"]["claude_retention_days"], 30)
+    # Empty files or logs from another year in a config dir don't set retention either.
+    jl(cfg / "projects" / "-nowhere-old" / "empty.jsonl", [])
+    jl(
+        cfg / "projects" / "-nowhere-old" / "old.jsonl",
+        [
+            {
+                "cwd": "/nowhere/old",
+                "sessionId": "old",
+                "type": "user",
+                "timestamp": "2025-06-01T09:00:00Z",
+                "message": {"role": "user", "content": "add a csv export"},
+            },
+            {
+                "cwd": "/nowhere/old",
+                "sessionId": "old",
+                "type": "assistant",
+                "timestamp": "2025-06-01T09:01:00Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "Write2",
+                            "name": "Write",
+                            "input": {
+                                "file_path": "/nowhere/old/src/export.py",
+                                "content": "x",
+                            },
+                        }
+                    ],
+                    "id": "old1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 5},
+                },
+            },
+        ],
+    )
+    stale = wrapped.collect_sources(
+        [{"kind": "claude", "path": full}, {"kind": "claude", "path": cfg / "projects"}],
+        2026,
+    )
+    check(
+        "empty or out-of-year logs don't set retention",
+        stale["coverage"]["claude_retention_days"],
+        30,
+    )
 check(
     "default signature move is present",
     bool(plant["signature_move"]["title"]),

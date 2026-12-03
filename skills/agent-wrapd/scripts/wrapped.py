@@ -916,9 +916,10 @@ class Collector:
     def claude(self, root: Path):
         if not os.path.isdir(root):
             return
-        before = len(self.sessions)
+        before = sum(s.start is not None for s in self.sessions.values())
         self._claude_root(root)
-        if len(self.sessions) > before:  # a dir with no logs says nothing about them
+        # a dir with no in-year activity says nothing about the logs that were read
+        if sum(s.start is not None for s in self.sessions.values()) > before:
             self.claude_retentions.append(cleanup_period_days(root))
 
     def _claude_root(self, root: Path):
