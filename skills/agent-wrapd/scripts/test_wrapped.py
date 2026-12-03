@@ -1167,6 +1167,10 @@ check("plain dir", wrapped.project_name("/nowhere/acme"), "acme")
 # A seven-day retention window must not make one day of logs look pruned.
 check("one day never looks pruned with 7-day retention", wrapped.looks_pruned(d(12, 1), d(12, 1), 7), False)
 check("a full 7-day window still looks pruned", wrapped.looks_pruned(d(11, 25), d(12, 1), 7), True)
+# Surviving logs alone cannot prove deletion. A complete 24-day history sits
+# inside the slack for a 30-day window, so the wrap reports possible pruning
+# and the story copy hedges with "may".
+check("history inside the slack reads as possible pruning", wrapped.looks_pruned(d(3, 1), d(3, 24), 30), True)
 
 
 def dated_session(root, sid, ts, text):
@@ -1214,6 +1218,19 @@ with tempfile.TemporaryDirectory() as tmp:
     dated_session(tmp / "b" / "projects", "b0", "2026-11-03T12:00:00Z", "earlier session same account")
     pruned = wrapped.collect_sources([{"kind": "claude", "path": tmp / "b" / "projects"}], 2026)
     check("one account spanning the retention window reads truncated", pruned["coverage"]["truncated"], True)
+    check("pruning reads as possible, not confirmed", pruned["coverage"].get("claude_may_be_pruned"), True)
+    # An older source stretches the combined span past every truncated
+    # threshold. The Claude notice must survive in mixed-source wraps.
+    dated_session(tmp / "old" / "projects", "old1", "2026-01-15T12:00:00Z", "old session from another account")
+    mixed = wrapped.collect_sources(
+        [
+            {"kind": "claude", "path": tmp / "b" / "projects"},
+            {"kind": "claude", "path": tmp / "old" / "projects"},
+        ],
+        2026,
+    )
+    check("mixed sources stretch the combined span", mixed["coverage"]["truncated"], False)
+    check("mixed sources keep the Claude pruning signal", mixed["coverage"].get("claude_may_be_pruned"), True)
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
@@ -1281,6 +1298,7 @@ check(
     "rolled off disk." in page and "may have rolled off" not in page,
     False,
 )
+check("intro Claude notice keys off possible pruning", "claude_may_be_pruned" in page, True)
 check("card text wrapping breaks overlong words", "breakWord" in page, True)
 check("card text truncates visibly past the line budget", "fitLines" in page, True)
 

@@ -1549,6 +1549,11 @@ class Collector:
                 and (elapsed_days - span_days) >= 30
                 and pruned
             ),
+            # Surviving logs cannot prove deletion, so this stays a
+            # possibility. It stays separate from truncated, whose
+            # combined-span gates would hide the Claude notice when
+            # another source covers a longer period.
+            "claude_may_be_pruned": pruned,
             "claude_since": claude_first.date().isoformat() if claude_first else None,
             "claude_retention_days": retention,
             "claude_span_days": (

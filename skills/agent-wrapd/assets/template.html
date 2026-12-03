@@ -295,12 +295,13 @@ const sinceLabel = fmtDate(C.since);
 const untilLabel = fmtDate(C.until);
 const truncated = Boolean(C.truncated && sinceLabel && C.span_days);
 const claudeSinceLabel = fmtDate(C.claude_since) || sinceLabel;
+const claudePruned = Boolean((C.claude_may_be_pruned ?? C.truncated) && claudeSinceLabel);
 
 add("intro", `
   <img class="mark in" src="__DOSU_LOGO__" alt="Dosu">
   <h1 class="big md in" style="--d:200ms">Your ${D.year}<br>with agents</h1>
   <p class="label in" style="--d:400ms">${esc(D.name || "Hey")}, we went through ${int(T.sessions)} of your sessions.</p>
-  ${truncated ? `<p class="mono retention-tag in" style="--d:620ms">Claude Code logs start on ${esc(claudeSinceLabel)}. It deletes sessions after ${int(C.claude_retention_days || 30)} days, so older ones may be gone.</p>` : ""}
+  ${claudePruned ? `<p class="mono retention-tag in" style="--d:620ms">Claude Code logs start on ${esc(claudeSinceLabel)}. It deletes sessions after ${int(C.claude_retention_days || 30)} days, so older ones may be gone.</p>` : ""}
   <p class="mono start in" style="--d:900ms"><span class="kbd">Press → or </span>tap to start</p>`, { cls: "title" });
 
 const book = (D.books || []).find(b => b.title === "War and Peace") || (D.books || [])[0];
