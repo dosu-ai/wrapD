@@ -292,13 +292,14 @@ const slides = [];
 const add = (key, html, o = {}) => slides.push({ html, look: LOOKS[key] || LOOKS.babysit, ...o });
 
 const sinceLabel = fmtDate(C.since);
+const untilLabel = fmtDate(C.until);
 const truncated = Boolean(C.truncated && sinceLabel && C.span_days);
 
 add("intro", `
   <img class="mark in" src="__DOSU_LOGO__" alt="Dosu">
   <h1 class="big md in" style="--d:200ms">Your ${D.year}<br>with agents</h1>
   <p class="label in" style="--d:400ms">${esc(D.name || "Hey")}, we went through ${int(T.sessions)} of your sessions.</p>
-  ${truncated ? `<p class="mono retention-tag in" style="--d:620ms">Logs on disk go back to ${esc(sinceLabel)}, ${int(C.span_days)} days ago. Older sessions rolled off.</p>` : ""}
+  ${truncated ? `<p class="mono retention-tag in" style="--d:620ms">Logs on disk start on ${esc(sinceLabel)}. Claude Code deleted older sessions.</p>` : ""}
   <p class="mono start in" style="--d:900ms"><span class="kbd">Press → or </span>tap to start</p>`, { cls: "title" });
 
 const book = (D.books || []).find(b => b.title === "War and Peace") || (D.books || [])[0];
@@ -345,7 +346,7 @@ add("pitch", `
   <p class="q in">You stepped in</p>
   <div class="rule"></div>
   <div class="big md in" style="--d:250ms">${int(R.stepped_in)}<span class="unit">times</span></div>
-  <p class="label in" style="--d:450ms">${truncated ? `That count covers the last ${int(C.span_days)} days of logs.` : "Each step-in happened when an agent got stuck."}</p>
+  <p class="label in" style="--d:450ms">${truncated ? `That count covers ${int(C.span_days)} days of logs, ${esc(sinceLabel)} to ${esc(untilLabel || sinceLabel)}.` : "Each step-in happened when an agent got stuck."}</p>
   <p class="note in" style="--d:650ms">${truncated
     ? `A lot shows up in ${int(C.span_days)} days, and sessions before ${esc(sinceLabel)} rolled off disk. Engineering patterns unfold across months and years. Seshi saves your session logs long-term, and Dosu fixes the friction your team keeps hitting.`
     : "Every step-in points to a spot where your codebase slows agents down. Seshi saves your team's sessions long-term, and Dosu turns those patterns into runbooks and fixes."}</p>

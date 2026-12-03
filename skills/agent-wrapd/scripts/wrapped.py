@@ -715,6 +715,28 @@ class Session:
             self.last = ts
 
 
+def cleanup_period_days(projects_root: Path) -> int:
+    """Claude Code's cleanupPeriodDays from the settings.json next to projects/.
+    Claude Code deletes transcripts older than this at startup; 30 is its default."""
+    try:
+        days = json.loads((projects_root.parent / "settings.json").read_text())[
+            "cleanupPeriodDays"
+        ]
+        return days if isinstance(days, int) and days > 0 else 30
+    except (OSError, ValueError, KeyError, TypeError):
+        return 30
+
+
+def looks_pruned(first, last, retention) -> bool:
+    """True when Claude Code's surviving logs span about its retention window,
+    which is what deletion leaves behind. A shorter span means the user started
+    recently, so nothing rolled off. Seven days of slack allows for days without
+    sessions just before the cutoff."""
+    if not (first and last and retention):
+        return False
+    return (last.date() - first.date()).days + 1 >= retention - 7
+
+
 class Collector:
     def __init__(self, year: int, keep=None):
         self.year = year
@@ -742,6 +764,7 @@ class Collector:
         self.check_kind: dict[str, str] = {}
         self.first_seen: dict[str, datetime] = {}
         self.last_seen: dict[str, datetime] = {}
+        self.claude_retention = 0  # largest cleanupPeriodDays across Claude config dirs
         self.layers = Counter()
         self.check_runs = 0
         self.slots = defaultdict(set)  # ten-minute slot -> sessions active in it
@@ -886,6 +909,7 @@ class Collector:
     def claude(self, root: Path):
         if not os.path.isdir(root):
             return
+        self.claude_retention = max(self.claude_retention, cleanup_period_days(root))
         for proj_dir in sorted(root.iterdir()):
             if not os.path.isdir(proj_dir):
                 continue
@@ -1208,6 +1232,7 @@ class Collector:
             s.touch(end)
             s.active = min((end - start).total_seconds(), 3600)
             self.mark_source("Cursor", start)
+            self.mark_source("Cursor", end)
             self.day_sessions[end.date().isoformat()].add(s.sid)
             for line in log_lines(f):
                 try:
@@ -1461,6 +1486,7 @@ class Collector:
                 and last_all
                 and span_days < 180
                 and (elapsed_days - span_days) >= 30
+                and looks_pruned(claude_first, claude_last, self.claude_retention)
             ),
             "claude_since": claude_first.date().isoformat() if claude_first else None,
             "claude_span_days": (

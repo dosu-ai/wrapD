@@ -979,7 +979,20 @@ check(
 
 # Coverage, catchphrases, behavioral brief, and custom signature move.
 check("coverage tracks date span", plant["coverage"]["span_days"], 1)
-check("coverage detects late-year truncation", plant["coverage"]["truncated"], True)
+# One day of logs late in the year reads as a recent start, not deleted history.
+check("coverage does not call a short history truncated", plant["coverage"]["truncated"], False)
+d = lambda m, day: wrapped.datetime(2026, m, day)
+check("logs spanning the retention window look pruned", wrapped.looks_pruned(d(11, 3), d(12, 2), 30), True)
+check("a recent start does not look pruned", wrapped.looks_pruned(d(11, 20), d(12, 2), 30), False)
+check("no Claude Code logs means no pruning", wrapped.looks_pruned(None, d(12, 2), 30), False)
+with tempfile.TemporaryDirectory() as cfg:
+    cfg = Path(cfg)
+    (cfg / "projects").mkdir()
+    check("retention defaults to 30 days", wrapped.cleanup_period_days(cfg / "projects"), 30)
+    (cfg / "settings.json").write_text('{"cleanupPeriodDays": 90}')
+    check("retention reads cleanupPeriodDays", wrapped.cleanup_period_days(cfg / "projects"), 90)
+    (cfg / "settings.json").write_text("not json")
+    check("unreadable settings fall back to 30", wrapped.cleanup_period_days(cfg / "projects"), 30)
 check(
     "default signature move is present",
     bool(plant["signature_move"]["title"]),
