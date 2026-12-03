@@ -1489,6 +1489,7 @@ class Collector:
                 and looks_pruned(claude_first, claude_last, self.claude_retention)
             ),
             "claude_since": claude_first.date().isoformat() if claude_first else None,
+            "claude_retention_days": self.claude_retention or None,
             "claude_span_days": (
                 (claude_last.date() - claude_first.date()).days + 1
                 if claude_first and claude_last
