@@ -991,8 +991,19 @@ with tempfile.TemporaryDirectory() as cfg:
     check("retention defaults to 30 days", wrapped.cleanup_period_days(cfg / "projects"), 30)
     (cfg / "settings.json").write_text('{"cleanupPeriodDays": 90}')
     check("retention reads cleanupPeriodDays", wrapped.cleanup_period_days(cfg / "projects"), 90)
+    (cfg / "settings.json").write_text("{}")
+    check("settings without the key mean the default", wrapped.cleanup_period_days(cfg / "projects"), 30)
     (cfg / "settings.json").write_text("not json")
-    check("unreadable settings fall back to 30", wrapped.cleanup_period_days(cfg / "projects"), 30)
+    check("unreadable settings are unknown", wrapped.cleanup_period_days(cfg / "projects"), None)
+    # A config dir with no logs doesn't set the retention for the logs that were read.
+    (cfg / "settings.json").write_text('{"cleanupPeriodDays": 90}')
+    full = cfg / "full" / "projects"
+    factory_fixture(full)
+    empty = wrapped.collect_sources(
+        [{"kind": "claude", "path": cfg / "projects"}, {"kind": "claude", "path": full}],
+        2026,
+    )
+    check("empty config dirs don't set retention", empty["coverage"]["claude_retention_days"], 30)
 check(
     "default signature move is present",
     bool(plant["signature_move"]["title"]),

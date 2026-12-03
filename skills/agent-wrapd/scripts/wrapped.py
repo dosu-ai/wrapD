@@ -715,16 +715,21 @@ class Session:
             self.last = ts
 
 
-def cleanup_period_days(projects_root: Path) -> int:
+def cleanup_period_days(projects_root: Path):
     """Claude Code's cleanupPeriodDays from the settings.json next to projects/.
-    Claude Code deletes transcripts older than this at startup; 30 is its default."""
+    Claude Code deletes transcripts older than this at startup. A missing file or
+    key means the default of 30. A file that can't be read or parsed returns None,
+    because the real setting is unknown."""
     try:
-        days = json.loads((projects_root.parent / "settings.json").read_text())[
-            "cleanupPeriodDays"
-        ]
-        return days if isinstance(days, int) and days > 0 else 30
-    except (OSError, ValueError, KeyError, TypeError):
+        settings = json.loads((projects_root.parent / "settings.json").read_text())
+    except FileNotFoundError:
         return 30
+    except (OSError, ValueError):
+        return None
+    if not isinstance(settings, dict) or "cleanupPeriodDays" not in settings:
+        return 30 if isinstance(settings, dict) else None
+    days = settings["cleanupPeriodDays"]
+    return days if isinstance(days, int) and days > 0 else None
 
 
 def looks_pruned(first, last, retention) -> bool:
@@ -764,7 +769,9 @@ class Collector:
         self.check_kind: dict[str, str] = {}
         self.first_seen: dict[str, datetime] = {}
         self.last_seen: dict[str, datetime] = {}
-        self.claude_retention = 0  # largest cleanupPeriodDays across Claude config dirs
+        # cleanupPeriodDays of each Claude config dir that contributed a session.
+        # None marks a setting that couldn't be read.
+        self.claude_retentions: list = []
         self.layers = Counter()
         self.check_runs = 0
         self.slots = defaultdict(set)  # ten-minute slot -> sessions active in it
@@ -909,7 +916,12 @@ class Collector:
     def claude(self, root: Path):
         if not os.path.isdir(root):
             return
-        self.claude_retention = max(self.claude_retention, cleanup_period_days(root))
+        before = len(self.sessions)
+        self._claude_root(root)
+        if len(self.sessions) > before:  # a dir with no logs says nothing about them
+            self.claude_retentions.append(cleanup_period_days(root))
+
+    def _claude_root(self, root: Path):
         for proj_dir in sorted(root.iterdir()):
             if not os.path.isdir(proj_dir):
                 continue
@@ -1474,6 +1486,9 @@ class Collector:
         elapsed_days = (
             (last_all.date() - date(self.year, 1, 1)).days + 1 if last_all else 0
         )
+        rets = self.claude_retentions
+        # The largest window across dirs, or unknown if any dir's setting is.
+        retention = max(rets) if rets and None not in rets else None
         claude_first = self.first_seen.get("Claude Code")
         claude_last = self.last_seen.get("Claude Code")
         coverage = {
@@ -1486,10 +1501,10 @@ class Collector:
                 and last_all
                 and span_days < 180
                 and (elapsed_days - span_days) >= 30
-                and looks_pruned(claude_first, claude_last, self.claude_retention)
+                and looks_pruned(claude_first, claude_last, retention)
             ),
             "claude_since": claude_first.date().isoformat() if claude_first else None,
-            "claude_retention_days": self.claude_retention or None,
+            "claude_retention_days": retention,
             "claude_span_days": (
                 (claude_last.date() - claude_first.date()).days + 1
                 if claude_first and claude_last
