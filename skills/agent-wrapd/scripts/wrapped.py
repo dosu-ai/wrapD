@@ -410,6 +410,17 @@ def tool_label(name: str) -> str:
     return TOOL_NAMES.get(name, name)
 
 
+# A skill id is a short name, optionally namespaced with colons, such as
+# "code-review" or "plugin:search". Anything else, above all a local file
+# path from a Skill call, gets no label and stays out of every output.
+_SKILL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(:[A-Za-z0-9][A-Za-z0-9_-]*)*$")
+
+
+def skill_label(raw):
+    name = str(raw or "").strip().lstrip("/")
+    return "/" + name if _SKILL_NAME.match(name) else None
+
+
 _project_cache: dict[tuple, str] = {}
 
 
@@ -735,11 +746,16 @@ def cleanup_period_days(projects_root: Path):
 def looks_pruned(first, last, retention) -> bool:
     """True when Claude Code's surviving logs span about its retention window,
     which is what deletion leaves behind. A shorter span means the user started
-    recently, so nothing rolled off. Seven days of slack allows for days without
-    sessions just before the cutoff."""
+    recently, so nothing rolled off. Slack allows for days without sessions just
+    before the cutoff. It stays well under the window itself, and one day of
+    logs is never enough, so a short window cannot make a new user look pruned."""
     if not (first and last and retention):
         return False
-    return (last.date() - first.date()).days + 1 >= retention - 7
+    span = (last.date() - first.date()).days + 1
+    if span < 2:
+        return False
+    slack = min(7, retention // 4)
+    return span >= retention - slack
 
 
 class Collector:
@@ -772,6 +788,10 @@ class Collector:
         # cleanupPeriodDays of each Claude config dir that contributed a session.
         # None marks a setting that couldn't be read.
         self.claude_retentions: list = []
+        # (first, last, retention) per contributing Claude config dir. Pruning
+        # is judged per dir, so two new accounts cannot combine into a span
+        # that looks like deletion.
+        self.claude_roots: list = []
         self.layers = Counter()
         self.check_runs = 0
         self.slots = defaultdict(set)  # ten-minute slot -> sessions active in it
@@ -916,11 +936,24 @@ class Collector:
     def claude(self, root: Path):
         if not os.path.isdir(root):
             return
-        before = sum(s.start is not None for s in self.sessions.values())
+        before = set(self.sessions)
         self._claude_root(root)
+        new = [
+            s
+            for sid, s in self.sessions.items()
+            if sid not in before and s.start is not None
+        ]
         # a dir with no in-year activity says nothing about the logs that were read
-        if sum(s.start is not None for s in self.sessions.values()) > before:
-            self.claude_retentions.append(cleanup_period_days(root))
+        if new:
+            retention = cleanup_period_days(root)
+            self.claude_retentions.append(retention)
+            self.claude_roots.append(
+                (
+                    min(s.start for s in new),
+                    max(s.end or s.start for s in new),
+                    retention,
+                )
+            )
 
     def _claude_root(self, root: Path):
         for proj_dir in sorted(root.iterdir()):
@@ -1015,7 +1048,9 @@ class Collector:
                         name = cmd.group(1)
                         if name in BUILTIN_COMMANDS:
                             continue
-                        self.skills["/" + name] += 1
+                        label = skill_label(name)
+                        if label:
+                            self.skills[label] += 1
                         args = re.search(
                             r"<command-args>(.*?)</command-args>", raw, re.DOTALL
                         )
@@ -1066,7 +1101,9 @@ class Collector:
             lines = (nlines(inp.get("content")), 0)
             files = (inp.get("file_path"),)
         elif name == "Skill" and inp.get("skill"):
-            self.skills["/" + str(inp["skill"]).lstrip("/")] += 1
+            label = skill_label(inp["skill"])
+            if label:
+                self.skills[label] += 1
         self.add_tool(
             s, name, lines, files, str(inp.get("command") or ""), c.get("id"), code
         )
@@ -1236,6 +1273,10 @@ class Collector:
                 continue  # broken link, or a date the clock can't hold
             if not self.in_year(end):
                 continue
+            if not self.in_year(start):
+                # Created before Jan 1 but still in use this year. Coverage
+                # for this year's wrap starts at the in-year activity.
+                start = end
             cwd = resolve_dashed(f.parts[len(root.parts)])
             if not self.kept(cwd):
                 continue
@@ -1492,6 +1533,10 @@ class Collector:
         retention = max(rets) if rets and None not in rets else None
         claude_first = self.first_seen.get("Claude Code")
         claude_last = self.last_seen.get("Claude Code")
+        pruned = any(
+            looks_pruned(first, last, root_retention)
+            for first, last, root_retention in self.claude_roots
+        )
         coverage = {
             "since": first_all.date().isoformat() if first_all else None,
             "until": last_all.date().isoformat() if last_all else None,
@@ -1502,7 +1547,7 @@ class Collector:
                 and last_all
                 and span_days < 180
                 and (elapsed_days - span_days) >= 30
-                and looks_pruned(claude_first, claude_last, retention)
+                and pruned
             ),
             "claude_since": claude_first.date().isoformat() if claude_first else None,
             "claude_retention_days": retention,
@@ -1624,6 +1669,7 @@ class Collector:
 
         edited = [s for s in driven if s.edits]
         checked = sum(1 for s in edited if s.checks)
+        edit_check_runs = sum(s.checks for s in edited)
         corrections = sum(
             bool(CORRECTION.match(t)) for s in driven for t in s.turns[1:]
         )
@@ -1688,7 +1734,7 @@ class Collector:
                 "hero": f"{round(100 * score['verify'])}%" if edited else "-",
                 "label": "of your sessions that changed code also ran tests, lint, or a type check",
                 "evidence": [
-                    f"{plural(self.check_runs, 'check run')} across {plural(len(edited), 'session')} that changed code.",
+                    f"{plural(edit_check_runs, 'check run')} across {plural(len(edited), 'session')} that changed code.",
                 ],
             },
             "trust": {
@@ -1872,7 +1918,7 @@ def default_signature_move(data: dict) -> dict:
         candidates.append(
             (
                 night * 1.5,
-                "Kicking off late-night sessions after 10 PM",
+                "Keeping agents burning tokens past 10 PM",
                 f"{night:.0f}% of your tokens burned between 10 PM and 5 AM.",
             )
         )
@@ -2140,6 +2186,11 @@ def redact(data: dict) -> dict:
     # Repeated prompts are the user's own words, and the fallback signature move
     # can quote one, so clear them and pick the fallback again without them.
     data["catchphrases"] = []
+    # A skill label should already be a plain name. Drop anything else here
+    # too, so a path-like label can never reach a shared wrap.
+    data["skills"] = [
+        x for x in data.get("skills") or [] if skill_label(x.get("name"))
+    ]
     if not (data.get("signature_move") or {}).get("custom"):
         data["signature_move"] = default_signature_move(data)
     for x in data.get("top_sessions") or []:

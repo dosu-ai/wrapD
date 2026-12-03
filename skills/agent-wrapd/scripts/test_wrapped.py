@@ -12,6 +12,7 @@ Dependency-free (no pytest).
 import ast
 import importlib.util
 import json
+import os
 import re
 import sys
 import tempfile
@@ -1160,6 +1161,128 @@ check(
     "repo url", wrapped.project_name("/x/y", "git@github.com:dosu-ai/dosu.git"), "dosu"
 )
 check("plain dir", wrapped.project_name("/nowhere/acme"), "acme")
+
+# Regression tests for the Sol review of PR #5 (2026-12-03).
+
+# A seven-day retention window must not make one day of logs look pruned.
+check("one day never looks pruned with 7-day retention", wrapped.looks_pruned(d(12, 1), d(12, 1), 7), False)
+check("a full 7-day window still looks pruned", wrapped.looks_pruned(d(11, 25), d(12, 1), 7), True)
+
+
+def dated_session(root, sid, ts, text):
+    jl(
+        root / "-nowhere-acme" / f"{sid}.jsonl",
+        [
+            {
+                "cwd": "/nowhere/acme",
+                "sessionId": sid,
+                "type": "user",
+                "timestamp": ts,
+                "message": {"role": "user", "content": text},
+            },
+            {
+                "cwd": "/nowhere/acme",
+                "sessionId": sid,
+                "type": "assistant",
+                "timestamp": ts,
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "id": sid + "m",
+                    "usage": {"input_tokens": 5},
+                },
+            },
+        ],
+    )
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    # Two new accounts, one session each. Together they span the 30-day
+    # retention window, but neither account lost logs on its own.
+    dated_session(tmp / "a" / "projects", "a1", "2026-11-02T12:00:00Z", "first account session")
+    dated_session(tmp / "b" / "projects", "b1", "2026-12-01T12:00:00Z", "second account session")
+    both = wrapped.collect_sources(
+        [
+            {"kind": "claude", "path": tmp / "a" / "projects"},
+            {"kind": "claude", "path": tmp / "b" / "projects"},
+        ],
+        2026,
+    )
+    check("two new accounts do not combine into truncated history", both["coverage"]["truncated"], False)
+    # One account whose own logs span the retention window still reads pruned.
+    dated_session(tmp / "b" / "projects", "b0", "2026-11-03T12:00:00Z", "earlier session same account")
+    pruned = wrapped.collect_sources([{"kind": "claude", "path": tmp / "b" / "projects"}], 2026)
+    check("one account spanning the retention window reads truncated", pruned["coverage"]["truncated"], True)
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    # One session edits code, a separate session only runs a check. The
+    # verification evidence must count checks in editing sessions only.
+    claude_session(tmp, "e1", [("user", "change the login code")] + edit("src/login.py", "a", "b"))
+    claude_session(tmp, "t1", [("user", "run the test suite please")] + run("ct", "pytest"))
+    split = wrapped.collect(tmp, tmp / "none", 2026)
+    verify = next(f for f in split["factors"] if f["key"] == "verify")
+    check("verify hero counts editing sessions", verify["hero"], "0%")
+    check(
+        "verify evidence counts checks in editing sessions only",
+        verify["evidence"][0].startswith("0 check runs"),
+        True,
+    )
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    # A Skill call can carry a local file path. It must not reach the brief.
+    def skill_call(cid, skill):
+        return [
+            (
+                "assistant",
+                [{"type": "tool_use", "id": cid, "name": "Skill", "input": {"skill": skill}}],
+            )
+        ]
+
+    claude_session(
+        tmp,
+        "sk1",
+        [("user", "review this change")]
+        + skill_call("s1", "/fixture/private/path/SKILL.md")
+        + skill_call("s2", "code-review"),
+    )
+    skills_data = wrapped.collect(tmp, tmp / "none", 2026)
+    names = [x["name"] for x in skills_data["skills"]]
+    check("path-like skill labels are dropped", any("fixture" in n for n in names), False)
+    check("plain skill labels are kept", "/code-review" in names, True)
+    private_brief = wrapped.brief_text(wrapped.redact({**skills_data, "name": "Taylor"}))
+    check("private brief hides local paths from skill calls", "/fixture" in private_brief, False)
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    # A Cursor transcript created last year and modified this year belongs
+    # to this year's wrap. Coverage must start inside the year.
+    transcript = tmp / "cursor" / "-nowhere-acme" / "agent-transcripts" / "t1.jsonl"
+    jl(transcript, [{"role": "user", "message": {"content": "hello from cursor"}}])
+    created = wrapped.datetime(2025, 12, 31, 12).timestamp()
+    modified = wrapped.datetime(2026, 1, 1, 12).timestamp()
+    os.utime(transcript, (created, created))
+    os.utime(transcript, (modified, modified))
+    cursor_data = wrapped.collect_sources([{"kind": "cursor", "path": tmp / "cursor"}], 2026)
+    check("cursor coverage starts inside the year", cursor_data["coverage"]["since"], "2026-01-01")
+    check("cursor coverage span stays inside the year", cursor_data["coverage"]["span_days"], 1)
+
+# Night share measures tokens processed after 10 PM, not session starts.
+night_move = wrapped.default_signature_move({"style": {"night": 40}})
+check("night signature does not claim sessions start at night", "Kicking off" in night_move["title"], False)
+check("night signature still names the late hours", "10 PM" in night_move["title"], True)
+
+skill_md = (Path(__file__).parents[1] / "SKILL.md").read_text()
+check("skill workflow carries --year through brief and render", skill_md.count("[--year") >= 2, True)
+check(
+    "pitch slide does not state that sessions rolled off disk",
+    "rolled off disk." in page and "may have rolled off" not in page,
+    False,
+)
+check("card text wrapping breaks overlong words", "breakWord" in page, True)
+check("card text truncates visibly past the line budget", "fitLines" in page, True)
 
 if failures:
     print("\n".join(failures))

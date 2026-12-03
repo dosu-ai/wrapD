@@ -347,9 +347,9 @@ add("pitch", `
   <p class="q in">You stepped in</p>
   <div class="rule"></div>
   <div class="big md in" style="--d:250ms">${int(R.stepped_in)}<span class="unit">times</span></div>
-  <p class="label in" style="--d:450ms">${truncated ? `That count covers ${int(C.span_days)} days of logs, ${esc(sinceLabel)} to ${esc(untilLabel || sinceLabel)}.` : "Each step-in happened when an agent got stuck."}</p>
+  <p class="label in" style="--d:450ms">${truncated ? `That count covers ${int(C.span_days)} day${C.span_days === 1 ? "" : "s"} of logs${untilLabel && untilLabel !== sinceLabel ? `, ${esc(sinceLabel)} to ${esc(untilLabel)}` : ` on ${esc(sinceLabel)}`}.` : "Each step-in happened when an agent got stuck."}</p>
   <p class="note in" style="--d:650ms">${truncated
-    ? `A lot shows up in ${int(C.span_days)} days, and sessions before ${esc(sinceLabel)} rolled off disk. Engineering patterns unfold across months and years. Seshi saves your session logs long-term, and Dosu fixes the friction your team keeps hitting.`
+    ? `A lot shows up in ${int(C.span_days)} days, and sessions before ${esc(sinceLabel)} may have rolled off disk. Engineering patterns unfold across months and years. Seshi saves your session logs long-term, and Dosu fixes the friction your team keeps hitting.`
     : "Every step-in points to a spot where your codebase slows agents down. Seshi saves your team's sessions long-term, and Dosu turns those patterns into runbooks and fixes."}</p>
   <div class="cta-row in" style="--d:850ms">
     <a class="btn pink" href="https://dosu.dev/?utm_source=wrapd&utm_medium=wrap&utm_content=pitch" target="_blank" rel="noopener noreferrer">Explore Agent DevX</a>
@@ -433,14 +433,38 @@ const LINKEDIN = "https://www.linkedin.com/sharing/share-offsite/?url=";
 const XPOST = "https://x.com/intent/post?text=";
 const FILE = `agent-wrapd-${D.year}.png`;
 
+function breakWord(ctx, word, max) {
+  const parts = [];
+  let rest = word;
+  while (rest && ctx.measureText(rest).width > max) {
+    let n = rest.length;
+    while (n > 1 && ctx.measureText(rest.slice(0, n)).width > max) n--;
+    parts.push(rest.slice(0, n));
+    rest = rest.slice(n);
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
 function wrap(ctx, text, max) {
   const lines = [];
   let line = "";
-  for (const word of text.split(" ")) {
-    const t = line ? line + " " + word : word;
-    if (line && ctx.measureText(t).width > max) { lines.push(line); line = word; } else line = t;
+  for (const raw of text.split(" ")) {
+    for (const word of breakWord(ctx, raw, max)) {
+      const t = line ? line + " " + word : word;
+      if (line && ctx.measureText(t).width > max) { lines.push(line); line = word; } else line = t;
+    }
   }
   return line ? [...lines, line] : lines;
+}
+
+function fitLines(ctx, lines, max, budget) {
+  if (lines.length <= budget) return lines;
+  const kept = lines.slice(0, budget);
+  let last = kept[budget - 1];
+  while (last && ctx.measureText(last + "…").width > max) last = last.slice(0, -1);
+  kept[budget - 1] = last + "…";
+  return kept;
 }
 
 async function drawCard() {
@@ -474,7 +498,8 @@ async function drawCard() {
   x.font = font(500, 28, "--sans");
   const quoteLines = wrap(x, `"${cap(P.line || "")}."`, 560);
   x.font = font(400, 34, "--display");
-  const sigLines = SM.title ? wrap(x, SM.title, cw - 2 * pad - 52).slice(0, 3) : [];
+  const sigMax = cw - 2 * pad - 52;
+  const sigLines = SM.title ? fitLines(x, wrap(x, SM.title, sigMax), sigMax, 3) : [];
   const sigH = sigLines.length ? 68 + sigLines.length * 40 + 24 : 0;
   const ch = 166 + nameLines.length * 82 + quoteLines.length * 38 + sigH + 382;
   const cx = (W - cw) / 2, cy = Math.max(205, Math.min(H - ch - 44, Math.round((H - ch) / 2 + 85)));

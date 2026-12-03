@@ -17,7 +17,7 @@ A local Python script precomputes the stats and renders a fixed HTML template, s
    python3 ${CLAUDE_SKILL_DIR}/scripts/wrapped.py --scan
    ```
 
-   The scan lists every log folder it found, including each Claude Code config directory such as `claude` and `claude-personal`, plus `codex` and `cursor`, along with the top projects and session counts. Add `--year <YYYY>` when the user names a year.
+   The scan lists every log folder it found, including each Claude Code config directory such as `claude` and `claude-personal`, plus `codex` and `cursor`, along with the top projects and session counts. Add `--year <YYYY>` when the user names a year, and pass that same `--year` to the `--brief` run and the final render below. Without it, the later commands default to the current year and can wrap a different year than the one you scanned.
 
 2. Unless the user told you what to include, ask once in a single question, using your multiple-choice question tool if available, with everything selected as the default:
    - which accounts or agents to include
@@ -27,19 +27,19 @@ A local Python script precomputes the stats and renders a fixed HTML template, s
 3. Pull the compact behavioral brief of around 30 lines, with no raw transcripts:
 
    ```bash
-   python3 ${CLAUDE_SKILL_DIR}/scripts/wrapped.py --brief [--sources claude,codex] [--projects a,b | --exclude-projects c] [--private]
+   python3 ${CLAUDE_SKILL_DIR}/scripts/wrapped.py --brief [--year <YYYY>] [--sources claude,codex] [--projects a,b | --exclude-projects c] [--private]
    ```
 
 4. Write one oddly specific, work-safe signature move under 85 characters for `--signature-move` and a one-line receipt under 130 characters for `--signature-move-note` using that brief:
    - **Behavioral facts over psychology.** Ground the signature move in at least two concrete details from the brief, such as active hours, peak time, prompt tics, parallel sessions, interrupts, the flakiest tool, or project themes when `--private` isn't set. Don't speculate about emotions or personality, and don't invent counts or durations that aren't in the brief.
    - **Action phrase.** Phrase the signature move as a repeatable habit in action form, such as "Launching 51 agents at lunch and still asking 'where we at'" or "Hitting Escape mid-run," instead of a "Most Likely to" yearbook superlative. Keep it slightly absurd and work-safe so a coworker laughs and wants to run the skill too, and avoid mean, creepy, or corporate phrasing.
    - **Zero AI clichés.** Skip generic labels such as "Wizard," "Ninja," "Guru," "Grand Vizier," and "Maestro." Match the phrasing to the person's habits, and avoid em dashes, curly quotes, and filler adverbs such as `actually`, `already`, and `just`.
-   - **Honor `--private`.** When the user passes `--private`, keep project names, repo names, file names, and session titles out of both `--signature-move` and `--signature-move-note`.
+   - **Honor `--private`.** When the user passes `--private`, keep project names, repo names, file names, local file paths, and session titles out of both `--signature-move` and `--signature-move-note`. The script puts custom signature text on the card and in the share copy exactly as you give it, so the wording you pass is yours to check before the wrap is shared.
 
 5. Render the wrap with their scope and signature move:
 
    ```bash
-   python3 ${CLAUDE_SKILL_DIR}/scripts/wrapped.py [--sources claude,codex] [--projects a,b | --exclude-projects c] [--private] --signature-move "<action phrase>" --signature-move-note "<one-line receipt>"
+   python3 ${CLAUDE_SKILL_DIR}/scripts/wrapped.py [--year <YYYY>] [--sources claude,codex] [--projects a,b | --exclude-projects c] [--private] --signature-move "<action phrase>" --signature-move-note "<one-line receipt>"
    ```
 
    The script writes `~/Downloads/agent-wrapd-<year>.html` and opens the file in the browser.
@@ -51,7 +51,7 @@ Other options, when the user asks: `--year`, `--out PATH`, `--name NAME`, `--no-
 ## Notes
 
 - **Privacy.** Everything runs in one readable standard-library Python file for Python 3.9+, including the version macOS ships, plus one HTML template with no external dependencies or binaries. The script never touches the network, and `test_wrapped.py` pins its imports to a standard-library allowlist. The generated page sets a Content-Security-Policy with `default-src 'none'`, so the browser refuses every request except Dosu's two web fonts from `dosu.dev`. Offline, the page falls back to Georgia and the system sans font. The docstring at the top of `scripts/wrapped.py` lists every file the script reads and writes.
-- **Retention cutoff.** Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default, so its share covers what's still on disk. The `--scan`, `--brief`, and `--json` outputs report each source's date span, and the story notes the cutoff only when Claude Code's surviving logs span about `cleanupPeriodDays`, which is what deletion leaves behind. A short history from a recent start gets no note.
+- **Retention cutoff.** Claude Code deletes transcripts after `cleanupPeriodDays`, 30 days by default, so its share covers what's still on disk. The `--scan` output gives each folder's session count and first log date. The `--brief` output gives one combined date span for the whole wrap. The `--json` stats give a first and last date per agent, with every Claude Code config folder combined under Claude Code. The story notes the cutoff only when one config folder's own surviving logs span about its `cleanupPeriodDays`, which is what deletion leaves behind. A short history from a recent start gets no note.
 - **Token totals.** Token counts include everything the model processed: input, cache writes, cache reads, and output. Cursor transcripts contain no token counts, so Cursor adds sessions and turns only.
 - **Four factors.** Each factor produces a 0-100 score and one headline stat:
   - **Babysitting.** This factor measures the median stretch of agent work between two human messages against a guessed typical 1.5 minutes, weighed against interrupts, status checks, and redirects. The headline shows the longest active stretch an agent worked without hearing from you, with a 5-minute idle cap.
